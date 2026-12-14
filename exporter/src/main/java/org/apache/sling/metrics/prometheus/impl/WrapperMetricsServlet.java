@@ -123,28 +123,28 @@ public class WrapperMetricsServlet extends MetricsServlet {
                 continue;
             }
             for (MetricFamilySamples family : extensionFamilies) {
-                if (families.containsKey(family.name)) {
-                    continue;
-                }
-                Set<SeriesKey> keys = new HashSet<>();
-                boolean collision = false;
-                for (Sample sample : family.samples) {
-                    SeriesKey key = new SeriesKey(sample);
-                    Set<String> owners = nativeOwners.get(key);
-                    if ((owners != null && (owners.size() != 1 || !owners.contains(family.name)))
-                            || extensionSeries.contains(key) || !keys.add(key)) {
-                        collision = true;
-                        break;
-                    }
-                }
-                if (!collision) {
+                if (!families.containsKey(family.name) && reserveSeries(family, nativeOwners, extensionSeries)) {
                     families.put(family.name, family);
-                    extensionSeries.addAll(keys);
                 }
             }
         }
         nativeFamilies.forEach(family -> families.putIfAbsent(family.name, family));
         return new ArrayList<>(families.values());
+    }
+
+    private static boolean reserveSeries(
+            MetricFamilySamples family, Map<SeriesKey, Set<String>> nativeOwners, Set<SeriesKey> extensionSeries) {
+        Set<SeriesKey> keys = new HashSet<>();
+        for (Sample sample : family.samples) {
+            SeriesKey key = new SeriesKey(sample);
+            Set<String> owners = nativeOwners.get(key);
+            boolean ownedByOtherNativeFamily = owners != null && (owners.size() != 1 || !owners.contains(family.name));
+            if (ownedByOtherNativeFamily || extensionSeries.contains(key) || !keys.add(key)) {
+                return false;
+            }
+        }
+        extensionSeries.addAll(keys);
+        return true;
     }
 
     @Deactivate

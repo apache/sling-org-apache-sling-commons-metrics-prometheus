@@ -26,6 +26,7 @@ import org.junit.Test;
 
 /** Tests failure isolation and scalar conversion in {@link PrometheusSink}. */
 public class PrometheusSinkTest {
+    /** The warning limiter admits a new diagnostic only after the suppression interval. */
     @Test
     public void suppressesRepeatWarningsUntilTheNextInterval() {
         WarningLimiter warnings = new WarningLimiter();
@@ -36,6 +37,7 @@ public class PrometheusSinkTest {
         Assert.assertFalse(warnings.tryAcquire(minute));
     }
 
+    /** A failed or unsupported gauge must not hide valid numeric and boolean series. */
     @Test
     public void keepsHealthySamplesWhenAGaugeFailsOrCannotBeRepresented() {
         Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
@@ -45,11 +47,14 @@ public class PrometheusSinkTest {
         });
         sink.gauge("text", "Gauge", () -> "unrepresentable");
         sink.gauge("ready", "Gauge", () -> 12.5);
+        sink.gauge("enabled", "Gauge", () -> false);
 
-        Assert.assertEquals(Set.of("oak_ready"), families.keySet());
+        Assert.assertEquals(Set.of("oak_ready", "oak_enabled"), families.keySet());
         Assert.assertEquals(12.5, families.get("oak_ready").samples.get(0).value, 0);
+        Assert.assertEquals(0.0, families.get("oak_enabled").samples.get(0).value, 0);
     }
 
+    /** A cancelled gauge preserves interruption without emitting a sample. */
     @Test
     public void preservesInterruptionWhenAGaugeIsCancelled() {
         Map<String, MetricFamilySamples> families = new LinkedHashMap<>();

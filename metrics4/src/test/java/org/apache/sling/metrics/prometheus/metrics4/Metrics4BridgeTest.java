@@ -15,6 +15,7 @@
  */
 package org.apache.sling.metrics.prometheus.metrics4;
 
+import java.util.HashMap;
 import java.util.Hashtable;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +26,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import com.codahale.metrics.MetricRegistry;
+import io.prometheus.client.Collector.MetricFamilySamples;
 import org.apache.felix.framework.FrameworkFactory;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
 import org.junit.Assert;
@@ -43,13 +45,10 @@ public class Metrics4BridgeTest {
     @Rule
     public final TemporaryFolder storage = new TemporaryFolder();
 
+    /** A later producer rename remains visible to both readers after the first callback finishes. */
     @Test
     public void usesLatestPublishedNameAfterOverlappingNotifications() throws Exception {
-        Framework framework = new FrameworkFactory().newFramework(Map.of(
-                Constants.FRAMEWORK_STORAGE, storage.newFolder().getAbsolutePath(),
-                Constants.FRAMEWORK_SYSTEMPACKAGES_EXTRA,
-                "com.codahale.metrics,org.apache.sling.commons.metrics.reporting"));
-        framework.start();
+        Framework framework = startFramework();
         try {
             BundleContext context = framework.getBundleContext();
             MetricRegistry registry = new MetricRegistry();
@@ -92,6 +91,62 @@ public class Metrics4BridgeTest {
             framework.stop();
             framework.waitForStop(TimeUnit.SECONDS.toMillis(10));
         }
+    }
+
+    /** Higher-ranked registries win a shared name; an unnamed registry keeps its own series. */
+    @Test
+    public void fallsBackWhenThePreferredMetricsRegistryIsRemoved() throws Exception {
+        Framework framework = startFramework();
+        try {
+            BundleContext context = framework.getBundleContext();
+            registerCounter(context, 3, named("oak"));
+            Hashtable<String, Object> properties = named("oak");
+            properties.put(Constants.SERVICE_RANKING, 10);
+            ServiceRegistration<MetricRegistry> preferred = registerCounter(context, 7, properties);
+            ServiceRegistration<MetricRegistry> unnamed = registerCounter(context, 11, named(" "));
+            Object serviceId = unnamed.getReference().getProperty(Constants.SERVICE_ID);
+            String fallbackName = "registry_" + serviceId + "_operations";
+            Metrics4Bridge bridge = new Metrics4Bridge(context);
+            try {
+                assertCounters(bridge.collect(), Map.of("oak_operations", 7.0, fallbackName, 11.0));
+
+                preferred.unregister();
+                assertCounters(bridge.collect(), Map.of("oak_operations", 3.0, fallbackName, 11.0));
+
+                unnamed.unregister();
+                assertCounters(bridge.collect(), Map.of("oak_operations", 3.0));
+            } finally {
+                bridge.deactivate();
+            }
+        } finally {
+            framework.stop();
+            framework.waitForStop(TimeUnit.SECONDS.toMillis(10));
+        }
+    }
+
+    private Framework startFramework() throws Exception {
+        Framework framework = new FrameworkFactory().newFramework(Map.of(
+                Constants.FRAMEWORK_STORAGE, storage.newFolder().getAbsolutePath(),
+                Constants.FRAMEWORK_SYSTEMPACKAGES_EXTRA,
+                "com.codahale.metrics,org.apache.sling.commons.metrics.reporting"));
+        framework.start();
+        return framework;
+    }
+
+    private static ServiceRegistration<MetricRegistry> registerCounter(
+            BundleContext context, long count, Hashtable<String, Object> properties) {
+        MetricRegistry registry = new MetricRegistry();
+        registry.counter("operations").inc(count);
+        return context.registerService(MetricRegistry.class, registry, properties);
+    }
+
+    private static void assertCounters(List<MetricFamilySamples> families, Map<String, Double> expected) {
+        Map<String, Double> values = new HashMap<>();
+        for (MetricFamilySamples family : families) {
+            Assert.assertEquals(1, family.samples.size());
+            Assert.assertNull(family.name, values.put(family.name, family.samples.get(0).value));
+        }
+        Assert.assertEquals(expected, values);
     }
 
     private static Hashtable<String, Object> named(String name) {

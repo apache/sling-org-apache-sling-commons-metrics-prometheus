@@ -1,0 +1,97 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.sling.metrics.prometheus.impl;
+
+import java.io.StringWriter;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import com.codahale.metrics.MetricRegistry;
+import io.prometheus.client.Collector;
+import io.prometheus.client.Collector.MetricFamilySamples;
+import io.prometheus.client.Collector.MetricFamilySamples.Sample;
+import io.prometheus.client.Collector.Type;
+import io.prometheus.client.dropwizard.DropwizardExports;
+import io.prometheus.client.exporter.common.TextFormat;
+import org.junit.Assert;
+import org.junit.Test;
+
+/** Tests mixed-version scrape assembly in {@link WrapperMetricsServlet}. */
+public class WrapperMetricsServletTest {
+    @Test
+    public void preservesNativeSeriesWhenAnotherFamilyOrCollectorFails() throws Exception {
+        MetricRegistry registry = new MetricRegistry();
+        registry.counter("oak_latency_count").inc(7);
+        registry.counter("oak_operations").inc(3);
+        registry.timer("oak_document_find").update(1, TimeUnit.SECONDS);
+        Collector nativeExports = new DropwizardExports(registry);
+        Collector failing = new Collector() {
+            @Override
+            public List<MetricFamilySamples> collect() {
+                throw new IllegalStateException("test collector unavailable");
+            }
+        };
+        Collector healthy = fixed(List.of(
+                new MetricFamilySamples("oak_latency", Type.SUMMARY, "latency",
+                        List.of(sample("oak_latency_count", 42))),
+                new MetricFamilySamples("oak_document_find_count", Type.GAUGE, "collision",
+                        List.of(sample("oak_document_find_count", 42))),
+                new MetricFamilySamples("oak_operations", Type.GAUGE, "operations",
+                        List.of(sample("oak_operations", 11))),
+                new MetricFamilySamples("oak_ready", Type.GAUGE, "ready", List.of(sample("oak_ready", 1)))));
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        try {
+            StringWriter text = new StringWriter();
+            TextFormat.write004(text,
+                    Collections.enumeration(servlet.collectFamilies(nativeExports, List.of(failing, healthy))));
+            String scrape = text.toString();
+            Assert.assertEquals(1, scrape.lines().filter(line -> line.startsWith("oak_latency_count ")).count());
+            Assert.assertEquals(1, scrape.lines().filter(line -> line.startsWith("oak_document_find_count ")).count());
+            Assert.assertTrue(scrape.contains("oak_latency_count 7.0\n"));
+            Assert.assertTrue(scrape.contains("oak_document_find_count 1.0\n"));
+            Assert.assertTrue(scrape.contains("oak_operations 11.0\n"));
+            Assert.assertTrue(scrape.contains("oak_ready 1.0\n"));
+        } finally {
+            servlet.deactivate();
+        }
+    }
+
+    @Test
+    public void returnsNativeCollectionDirectlyWithoutExtensions() {
+        List<MetricFamilySamples> nativeFamilies = List.of(
+                new MetricFamilySamples("native", Type.GAUGE, "native", List.of(sample("native", 7))));
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        try {
+            Assert.assertSame(nativeFamilies, servlet.collectFamilies(fixed(nativeFamilies), List.of()));
+        } finally {
+            servlet.deactivate();
+        }
+    }
+
+    private static Sample sample(String name, double value) {
+        return new Sample(name, List.of(), List.of(), value);
+    }
+
+    private static Collector fixed(List<MetricFamilySamples> families) {
+        return new Collector() {
+            @Override
+            public List<MetricFamilySamples> collect() {
+                return families;
+            }
+        };
+    }
+}

@@ -16,15 +16,24 @@
  */
 package org.apache.sling.metrics.prometheus.impl;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import javax.servlet.Servlet;
 
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Deactivate;
+import org.osgi.service.component.annotations.FieldOption;
 import org.osgi.service.component.annotations.Reference;
 import org.osgi.service.component.annotations.ReferenceCardinality;
 import org.osgi.service.component.annotations.ReferencePolicy;
@@ -44,6 +53,9 @@ import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.MetricRegistryListener;
 import com.codahale.metrics.Timer;
 
+import io.prometheus.client.Collector;
+import io.prometheus.client.Collector.MetricFamilySamples;
+import io.prometheus.client.Collector.MetricFamilySamples.Sample;
 import io.prometheus.client.CollectorRegistry;
 import io.prometheus.client.dropwizard.DropwizardExports;
 import io.prometheus.client.exporter.MetricsServlet;
@@ -65,15 +77,74 @@ public class WrapperMetricsServlet extends MetricsServlet {
     
     private final MetricRegistry metrics = new MetricRegistry();
     @SuppressWarnings("squid:S2226")
-    private DropwizardExports exports;
+    private Collector exports;
     private final Logger log = LoggerFactory.getLogger(getClass());
     
     private final ConcurrentMap<MetricRegistry, CopyMetricRegistryListener> childRegistries = new ConcurrentHashMap<>();
 
+    @Reference(
+            target = "(sling.metrics.prometheus.extension=true)",
+            cardinality = ReferenceCardinality.MULTIPLE,
+            fieldOption = FieldOption.UPDATE,
+            policy = ReferencePolicy.DYNAMIC)
+    private final List<Collector> additionalCollectors = new CopyOnWriteArrayList<>();
+
     @Activate
     public WrapperMetricsServlet() {
-        this.exports = new DropwizardExports(metrics);
+        DropwizardExports nativeExports = new DropwizardExports(metrics);
+        this.exports = new Collector() {
+            @Override
+            public List<MetricFamilySamples> collect() {
+                return collectFamilies(nativeExports, List.copyOf(additionalCollectors));
+            }
+        };
         CollectorRegistry.defaultRegistry.register(this.exports);
+    }
+
+    List<MetricFamilySamples> collectFamilies(Collector nativeExports, List<Collector> extensions) {
+        List<MetricFamilySamples> nativeFamilies = nativeExports.collect();
+        if (extensions.isEmpty()) {
+            return nativeFamilies;
+        }
+        Map<SeriesKey, Set<String>> nativeOwners = new HashMap<>();
+        for (MetricFamilySamples family : nativeFamilies) {
+            for (Sample sample : family.samples) {
+                nativeOwners.computeIfAbsent(new SeriesKey(sample), key -> new HashSet<>()).add(family.name);
+            }
+        }
+        Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
+        Set<SeriesKey> extensionSeries = new HashSet<>();
+        for (Collector collector : extensions) {
+            List<MetricFamilySamples> extensionFamilies;
+            try {
+                extensionFamilies = collector.collect();
+            } catch (RuntimeException | LinkageError e) {
+                log.warn("Unable to collect Prometheus extension {}", collector.getClass().getName(), e);
+                continue;
+            }
+            for (MetricFamilySamples family : extensionFamilies) {
+                if (families.containsKey(family.name)) {
+                    continue;
+                }
+                Set<SeriesKey> keys = new HashSet<>();
+                boolean collision = false;
+                for (Sample sample : family.samples) {
+                    SeriesKey key = new SeriesKey(sample);
+                    Set<String> owners = nativeOwners.get(key);
+                    if ((owners != null && (owners.size() != 1 || !owners.contains(family.name)))
+                            || extensionSeries.contains(key) || !keys.add(key)) {
+                        collision = true;
+                        break;
+                    }
+                }
+                if (!collision) {
+                    families.put(family.name, family);
+                    extensionSeries.addAll(keys);
+                }
+            }
+        }
+        nativeFamilies.forEach(family -> families.putIfAbsent(family.name, family));
+        return new ArrayList<>(families.values());
     }
 
     @Deactivate
@@ -110,6 +181,32 @@ public class WrapperMetricsServlet extends MetricsServlet {
             name = metricRegistry.toString();
         return name;
     }
+
+    private static final class SeriesKey {
+        private final String name;
+        private final Map<String, String> labels = new HashMap<>();
+
+        private SeriesKey(Sample sample) {
+            name = sample.name;
+            for (int i = 0; i < sample.labelNames.size(); i++) {
+                labels.put(sample.labelNames.get(i), sample.labelValues.get(i));
+            }
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof SeriesKey)) {
+                return false;
+            }
+            SeriesKey key = (SeriesKey) other;
+            return name.equals(key.name) && labels.equals(key.labels);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(name, labels);
+        }
+    }
     
     static class CopyMetricRegistryListener implements MetricRegistryListener {
 
@@ -129,9 +226,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
         
         public void stop() {
             child.removeListener(this);
-            child.getMetrics().keySet().stream()
-                .map( this::getMetricName )
-                .forEach( this::removeMetric );
+            child.getMetrics().keySet().forEach(this::removeMetric);
         }
 
         @Override

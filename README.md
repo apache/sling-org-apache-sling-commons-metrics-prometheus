@@ -15,8 +15,8 @@ This bundle exposes the collected metrics under the `/metrics` path and provides
 
 The bundle is compatible with [prometheus/client-java](https://github.com/prometheus/client_java/)
 versions up to 0.10.0. Version 0.11.0 introduced a mandatory dependency on opentelemetry-api,
-which is not a valid OSGi bundle. This was rectified in version 0.16.0, but unfortunately
-versions >= 0.15.0 depend on version 4.0 of Dropwizard metrics, which is not supported by the current org.apache.sling.commons.metrics.bundle .
+which is not a valid OSGi bundle. The main exporter uses `simpleclient_dropwizard` with
+Dropwizard Metrics 3. Do not replace it with a Metrics 4 build to add Metrics 4 registries.
 
 A recommended feature model file for deploying this bundle and additional dependencies is
 
@@ -48,3 +48,22 @@ A recommended feature model file for deploying this bundle and additional depend
     }
   ]
 ```
+
+### Dropwizard Metrics 4 alongside Metrics 3
+
+Keep the Dropwizard Metrics 3 bundles, but upgrade the exporter to a build
+containing the Metrics 4 collector binding; earlier versions cannot read it. Add
+`org.apache.sling:org.apache.sling.commons.metrics.prometheus.metrics4` and
+Dropwizard `metrics-core` 4.x to the same OSGi framework. The companion needs
+Java 17 and the Sling Commons Metrics reporting API from SLING-11500. It exposes
+native Metrics 4 registries to both `/metrics` and the Sling Web Console. The
+Web Console path requires Jakarta Servlet and the Felix Inventory API, separate
+from the `javax.servlet` API used by `/metrics`. After deployment, check for a
+known series from each Metrics version in the same `/metrics` scrape.
+
+Build and run the mixed-version integration test with `mvn -Pmetrics4 clean verify`.
+Until the reporting API is released, first install the Sling Commons Metrics
+`2.0.1-SNAPSHOT` containing SLING-11500 in the local Maven repository. The test
+switches the companion on and off in Felix while leaving the producer registries
+running. It exercises the real servlet and inventory services without requiring
+an AEM instance.

@@ -58,8 +58,8 @@ public class WrapperMetricsServletTest {
                         List.of(sample("oak_operations", 11))),
                 new MetricFamilySamples("oak_ready", Type.GAUGE, "ready", List.of(sample("oak_ready", 1)))));
         WrapperMetricsServlet servlet = new WrapperMetricsServlet();
-        try {
-            StringWriter text = new StringWriter();
+
+        try (StringWriter text = new StringWriter()) {
             TextFormat.write004(text,
                     Collections.enumeration(servlet.collectFamilies(nativeExports, List.of(failing, healthy))));
             String scrape = text.toString();

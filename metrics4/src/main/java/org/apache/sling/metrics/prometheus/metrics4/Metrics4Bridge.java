@@ -14,17 +14,14 @@
  */
 package org.apache.sling.metrics.prometheus.metrics4;
 
-import java.util.ArrayList;
 import java.util.Hashtable;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import com.codahale.metrics.MetricRegistry;
-import io.prometheus.client.Collector;
+import io.prometheus.client.Collector.MetricFamilySamples;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
+import org.apache.sling.commons.metrics.reporting.MetricsView;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
 import org.osgi.framework.ServiceReference;
@@ -32,23 +29,27 @@ import org.osgi.framework.ServiceRegistration;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Deactivate;
+import org.osgi.service.component.annotations.Reference;
 import org.osgi.util.tracker.ServiceTracker;
 import org.osgi.util.tracker.ServiceTrackerCustomizer;
 
 /** Publishes Metrics 4 registries for both the Sling Web Console and Prometheus. */
-@Component(service = Collector.class, immediate = true, property = "sling.metrics.prometheus.extension:Boolean=true")
-public final class Metrics4Bridge extends Collector {
-    private final ServiceTracker<MetricRegistry, Published> tracker;
+@Component(service = Consumer.class, immediate = true, property = "sling.metrics.prometheus.projections:Boolean=true")
+public final class Metrics4Bridge implements Consumer<Predicate<MetricFamilySamples>> {
+    private final ServiceTracker<MetricRegistry, ServiceRegistration<MetricSource>> tracker;
+    private final MetricsView view;
 
     /**
      * Tracks registries from this bundle's Metrics 4 class space.
      * @param context this component's bundle context
+     * @param view shared reporting service that ranks adapter metrics
      */
     @Activate
-    public Metrics4Bridge(BundleContext context) {
-        if (context == null) {
-            throw new IllegalArgumentException("Bundle context is required to track Metrics 4 registries");
+    public Metrics4Bridge(BundleContext context, @Reference MetricsView view) {
+        if (context == null || view == null) {
+            throw new IllegalArgumentException("Bundle context and metrics view are required for Metrics 4 reporting");
         }
+        this.view = view;
         tracker = new ServiceTracker<>(context, MetricRegistry.class, new RegistryServices(context));
         tracker.open();
     }
@@ -60,16 +61,29 @@ public final class Metrics4Bridge extends Collector {
 
     /** {@inheritDoc} */
     @Override
-    public List<MetricFamilySamples> collect() {
-        Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
-        Set<String> names = new HashSet<>();
-        tracker.getTracked().values().forEach(published -> {
-            String name = (String) published.reference.getProperty(MetricSource.NAME);
-            if (names.add(name)) {
-                published.source.collect(new PrometheusSink(name, families));
+    public void accept(Predicate<MetricFamilySamples> publish) {
+        if (publish == null) {
+            throw new IllegalArgumentException("Prometheus family predicate must not be null");
+        }
+        view.collect(new MetricsView.Reader() {
+            @Override
+            public boolean needsRates() {
+                return false;
+            }
+
+            @Override
+            public boolean includesNativeRegistries() {
+                // The servlet already renders Metrics 3, preserving its naming and sample-collision rules.
+                return false;
+            }
+
+            @Override
+            public boolean accept(String registry, ServiceReference<?> source, String name, MetricSource reading) {
+                PrometheusSink sink = new PrometheusSink(registry, publish);
+                reading.collect(sink);
+                return sink.accepted();
             }
         });
-        return new ArrayList<>(families.values());
     }
 
     private static Hashtable<String, Object> metadata(ServiceReference<MetricRegistry> reference) {
@@ -87,7 +101,8 @@ public final class Metrics4Bridge extends Collector {
         return properties;
     }
 
-    private static final class RegistryServices implements ServiceTrackerCustomizer<MetricRegistry, Published> {
+    private static final class RegistryServices
+            implements ServiceTrackerCustomizer<MetricRegistry, ServiceRegistration<MetricSource>> {
         private final BundleContext context;
 
         private RegistryServices(BundleContext context) {
@@ -95,7 +110,7 @@ public final class Metrics4Bridge extends Collector {
         }
 
         @Override
-        public Published addingService(ServiceReference<MetricRegistry> reference) {
+        public ServiceRegistration<MetricSource> addingService(ServiceReference<MetricRegistry> reference) {
             MetricRegistry registry = context.getService(reference);
             if (registry == null) {
                 return null;
@@ -103,7 +118,7 @@ public final class Metrics4Bridge extends Collector {
             try {
                 RegistrySource source = new RegistrySource(registry);
                 Hashtable<String, Object> properties = metadata(reference);
-                return new Published(source, context.registerService(MetricSource.class, source, properties));
+                return context.registerService(MetricSource.class, source, properties);
             } catch (RuntimeException | LinkageError e) {
                 context.ungetService(reference);
                 throw e;
@@ -111,34 +126,25 @@ public final class Metrics4Bridge extends Collector {
         }
 
         @Override
-        public void modifiedService(ServiceReference<MetricRegistry> reference, Published published) {
+        public void modifiedService(
+                ServiceReference<MetricRegistry> reference, ServiceRegistration<MetricSource> registration) {
             Hashtable<String, Object> properties;
             do {
                 properties = metadata(reference);
-                published.registration.setProperties(properties);
+                registration.setProperties(properties);
                 // A concurrent notification can publish newer metadata while this one is in flight.
             } while (!properties.equals(metadata(reference)));
         }
 
         @Override
-        public void removedService(ServiceReference<MetricRegistry> reference, Published published) {
+        public void removedService(
+                ServiceReference<MetricRegistry> reference, ServiceRegistration<MetricSource> registration) {
             try {
-                published.registration.unregister();
+                registration.unregister();
             } finally {
                 context.ungetService(reference);
             }
         }
     }
 
-    private static final class Published {
-        private final RegistrySource source;
-        private final ServiceRegistration<MetricSource> registration;
-        private final ServiceReference<MetricSource> reference;
-
-        private Published(RegistrySource source, ServiceRegistration<MetricSource> registration) {
-            this.source = source;
-            this.registration = registration;
-            this.reference = registration.getReference();
-        }
-    }
 }

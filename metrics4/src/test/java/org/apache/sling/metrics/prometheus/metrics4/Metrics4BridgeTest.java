@@ -17,7 +17,6 @@ package org.apache.sling.metrics.prometheus.metrics4;
 
 import java.util.HashMap;
 import java.util.Hashtable;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -26,7 +25,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import com.codahale.metrics.MetricRegistry;
-import io.prometheus.client.Collector.MetricFamilySamples;
 import org.apache.felix.framework.FrameworkFactory;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
 import org.junit.Assert;
@@ -40,12 +38,12 @@ import org.osgi.framework.ServiceReference;
 import org.osgi.framework.ServiceRegistration;
 import org.osgi.framework.launch.Framework;
 
-/** Tests metadata consistency across the two reporting paths in {@link Metrics4Bridge}. */
+/** Tests the adapter services published by {@link Metrics4Bridge}. */
 public class Metrics4BridgeTest {
     @Rule
     public final TemporaryFolder storage = new TemporaryFolder();
 
-    /** A later producer rename remains visible to both readers after the first callback finishes. */
+    /** A later producer rename remains visible after the first callback finishes. */
     @Test
     public void usesLatestPublishedNameAfterOverlappingNotifications() throws Exception {
         Framework framework = startFramework();
@@ -55,7 +53,7 @@ public class Metrics4BridgeTest {
             registry.counter("operations").inc();
             ServiceRegistration<MetricRegistry> producer =
                     context.registerService(MetricRegistry.class, registry, named("initial"));
-            Metrics4Bridge bridge = new Metrics4Bridge(context);
+            Metrics4Bridge bridge = new Metrics4Bridge(context, reader -> { });
             CountDownLatch firstPublished = new CountDownLatch(1);
             CountDownLatch releaseFirst = new CountDownLatch(1);
             ExecutorService threads = Executors.newFixedThreadPool(2);
@@ -77,8 +75,6 @@ public class Metrics4BridgeTest {
                 first.get(5, TimeUnit.SECONDS);
                 ServiceReference<MetricSource> projected = context.getServiceReference(MetricSource.class);
                 Assert.assertEquals("last", projected.getProperty(MetricSource.NAME));
-                Assert.assertEquals(List.of("last_operations"), bridge.collect().stream()
-                        .map(family -> family.name).toList());
             } finally {
                 threads.shutdownNow();
                 try {
@@ -93,9 +89,9 @@ public class Metrics4BridgeTest {
         }
     }
 
-    /** Higher-ranked registries win a shared name; an unnamed registry keeps its own series. */
+    /** Publishes native preference metadata, including a stable name for an unnamed registry. */
     @Test
-    public void fallsBackWhenThePreferredMetricsRegistryIsRemoved() throws Exception {
+    public void publishesPreferenceMetadataAndRemovesWithdrawnSource() throws Exception {
         Framework framework = startFramework();
         try {
             BundleContext context = framework.getBundleContext();
@@ -105,16 +101,17 @@ public class Metrics4BridgeTest {
             ServiceRegistration<MetricRegistry> preferred = registerCounter(context, 7, properties);
             ServiceRegistration<MetricRegistry> unnamed = registerCounter(context, 11, named(" "));
             Object serviceId = unnamed.getReference().getProperty(Constants.SERVICE_ID);
-            String fallbackName = "registry_" + serviceId + "_operations";
-            Metrics4Bridge bridge = new Metrics4Bridge(context);
+            String fallbackName = "registry-" + serviceId;
+            Metrics4Bridge bridge = new Metrics4Bridge(context, reader -> { });
             try {
-                assertCounters(bridge.collect(), Map.of("oak_operations", 7.0, fallbackName, 11.0));
-
+                var preferredSource = context.getServiceReference(MetricSource.class);
+                Assert.assertEquals(10, preferredSource.getProperty(Constants.SERVICE_RANKING));
+                Assert.assertEquals(preferred.getReference().getProperty(Constants.SERVICE_ID),
+                        preferredSource.getProperty(MetricSource.ORIGINAL_SERVICE_ID));
+                Assert.assertEquals(1, context.getServiceReferences(MetricSource.class,
+                        "(name=" + fallbackName + ")").size());
                 preferred.unregister();
-                assertCounters(bridge.collect(), Map.of("oak_operations", 3.0, fallbackName, 11.0));
-
-                unnamed.unregister();
-                assertCounters(bridge.collect(), Map.of("oak_operations", 3.0));
+                Assert.assertEquals(1, context.getServiceReferences(MetricSource.class, "(name=oak)").size());
             } finally {
                 bridge.deactivate();
             }
@@ -138,15 +135,6 @@ public class Metrics4BridgeTest {
         MetricRegistry registry = new MetricRegistry();
         registry.counter("operations").inc(count);
         return context.registerService(MetricRegistry.class, registry, properties);
-    }
-
-    private static void assertCounters(List<MetricFamilySamples> families, Map<String, Double> expected) {
-        Map<String, Double> values = new HashMap<>();
-        for (MetricFamilySamples family : families) {
-            Assert.assertEquals(1, family.samples.size());
-            Assert.assertNull(family.name, values.put(family.name, family.samples.get(0).value));
-        }
-        Assert.assertEquals(expected, values);
     }
 
     private static Hashtable<String, Object> named(String name) {

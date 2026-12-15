@@ -51,11 +51,12 @@ A recommended feature model file for deploying this bundle and additional depend
 
 ### Dropwizard Metrics 4 alongside Metrics 3
 
-Keep the Dropwizard Metrics 3 bundles, but upgrade the exporter to a build
-containing the Metrics 4 collector binding; earlier versions cannot read it. Add
+Keep the Dropwizard Metrics 3 bundles and upgrade the exporter and companion
+together so that the exporter can validate projected samples before accepting them. Add
 `org.apache.sling:org.apache.sling.commons.metrics.prometheus.metrics4` and
-Dropwizard `metrics-core` 4.x to the same OSGi framework. The companion needs
-Java 17 and the Sling Commons Metrics reporting API from SLING-11500. It exposes
+Dropwizard `metrics-core` 4.x to the same OSGi framework. Upgrade Sling Commons
+Metrics to a build containing the SLING-11500 reporting API before installing
+the Java 17 companion. It exposes
 native Metrics 4 registries to both `/metrics` and the Sling Web Console. The
 Web Console path requires Jakarta Servlet and the Felix Inventory API, separate
 from the `javax.servlet` API used by `/metrics`. After deployment, check for a

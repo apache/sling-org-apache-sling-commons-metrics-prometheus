@@ -16,10 +16,10 @@ package org.apache.sling.metrics.prometheus.metrics4;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 import io.prometheus.client.Collector;
 import io.prometheus.client.Collector.MetricFamilySamples;
@@ -34,11 +34,16 @@ final class PrometheusSink implements MetricSource.Sink {
     private static final WarningLimiter GAUGE_WARNINGS = new WarningLimiter();
     private static final List<Double> QUANTILES = List.of(0.5, 0.75, 0.95, 0.98, 0.99, 0.999);
     private final String prefix;
-    private final Map<String, MetricFamilySamples> families;
+    private final Predicate<MetricFamilySamples> publish;
+    private boolean accepted;
 
-    PrometheusSink(String registryName, Map<String, MetricFamilySamples> families) {
+    PrometheusSink(String registryName, Predicate<MetricFamilySamples> publish) {
         this.prefix = registryName + "_";
-        this.families = families;
+        this.publish = publish;
+    }
+
+    boolean accepted() {
+        return accepted;
     }
 
     /** {@inheritDoc} */
@@ -58,9 +63,9 @@ final class PrometheusSink implements MetricSource.Sink {
                 Thread.currentThread().interrupt();
             }
             if (GAUGE_WARNINGS.tryAcquire(System.nanoTime())) {
-                LOG.warn("Unable to read Metrics 4 gauge {} (repeat failures logged at debug)", prefix + name, e);
+                LOG.warn("Unable to read gauge {} (repeat failures logged at debug)", prefix + name, e);
             } else {
-                LOG.debug("Unable to read Metrics 4 gauge {}", prefix + name, e);
+                LOG.debug("Unable to read gauge {}", prefix + name, e);
             }
             return;
         }
@@ -113,6 +118,6 @@ final class PrometheusSink implements MetricSource.Sink {
     }
 
     private void addFamily(String name, Collector.Type type, List<Sample> samples) {
-        families.putIfAbsent(name, new MetricFamilySamples(name, type, "Dropwizard metric " + name, samples));
+        accepted |= publish.test(new MetricFamilySamples(name, type, "Dropwizard metric " + name, samples));
     }
 }

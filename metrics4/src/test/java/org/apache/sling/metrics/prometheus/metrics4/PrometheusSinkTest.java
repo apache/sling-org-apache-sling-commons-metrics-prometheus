@@ -41,7 +41,7 @@ public class PrometheusSinkTest {
     @Test
     public void keepsHealthySamplesWhenAGaugeFailsOrCannotBeRepresented() {
         Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
-        PrometheusSink sink = new PrometheusSink("oak", families);
+        PrometheusSink sink = new PrometheusSink("oak", family -> families.putIfAbsent(family.name, family) == null);
         sink.gauge("failing", "Gauge", () -> {
             throw new IOException("Gauge unavailable");
         });
@@ -58,7 +58,7 @@ public class PrometheusSinkTest {
     @Test
     public void preservesInterruptionWhenAGaugeIsCancelled() {
         Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
-        PrometheusSink sink = new PrometheusSink("oak", families);
+        PrometheusSink sink = new PrometheusSink("oak", family -> families.putIfAbsent(family.name, family) == null);
         try {
             sink.gauge("cancelled", "Gauge", () -> {
                 throw new InterruptedException("Gauge interrupted");

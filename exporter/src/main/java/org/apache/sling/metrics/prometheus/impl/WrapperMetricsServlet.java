@@ -27,6 +27,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import javax.servlet.Servlet;
 
@@ -89,6 +91,10 @@ public class WrapperMetricsServlet extends MetricsServlet {
             policy = ReferencePolicy.DYNAMIC)
     private final List<Collector> additionalCollectors = new CopyOnWriteArrayList<>();
 
+    @Reference(service = Consumer.class, target = "(sling.metrics.prometheus.projections=true)",
+            cardinality = ReferenceCardinality.OPTIONAL, policy = ReferencePolicy.DYNAMIC)
+    private volatile Consumer<Predicate<MetricFamilySamples>> projections;
+
     @Activate
     public WrapperMetricsServlet() {
         DropwizardExports nativeExports = new DropwizardExports(metrics);
@@ -103,7 +109,8 @@ public class WrapperMetricsServlet extends MetricsServlet {
 
     List<MetricFamilySamples> collectFamilies(Collector nativeExports, List<Collector> extensions) {
         List<MetricFamilySamples> nativeFamilies = nativeExports.collect();
-        if (extensions.isEmpty()) {
+        Consumer<Predicate<MetricFamilySamples>> projected = projections;
+        if (extensions.isEmpty() && projected == null) {
             return nativeFamilies;
         }
         Map<SeriesKey, Set<String>> nativeOwners = new HashMap<>();
@@ -114,6 +121,20 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
         Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
         Set<SeriesKey> extensionSeries = new HashSet<>();
+        Predicate<MetricFamilySamples> accept = family -> {
+            if (families.containsKey(family.name) || !reserveSeries(family, nativeOwners, extensionSeries)) {
+                return false;
+            }
+            families.put(family.name, family);
+            return true;
+        };
+        if (projected != null) {
+            try {
+                projected.accept(accept);
+            } catch (RuntimeException | LinkageError e) {
+                log.warn("Unable to collect Prometheus projections", e);
+            }
+        }
         for (Collector collector : extensions) {
             List<MetricFamilySamples> extensionFamilies;
             try {
@@ -122,11 +143,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
                 log.warn("Unable to collect Prometheus extension {}", collector.getClass().getName(), e);
                 continue;
             }
-            for (MetricFamilySamples family : extensionFamilies) {
-                if (!families.containsKey(family.name) && reserveSeries(family, nativeOwners, extensionSeries)) {
-                    families.put(family.name, family);
-                }
-            }
+            extensionFamilies.forEach(accept::test);
         }
         nativeFamilies.forEach(family -> families.putIfAbsent(family.name, family));
         return new ArrayList<>(families.values());

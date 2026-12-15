@@ -101,6 +101,9 @@ public class DualMetricsReportingIT {
                 context.ungetService(slingRegistry);
             }
             registerProducer(metrics3, "other", 17);
+            Object unnamed = type3.getConstructor().newInstance();
+            populate(unnamed, 29);
+            metrics3.getBundleContext().registerService(REGISTRY_CLASS, unnamed, null);
             registerProducer(metrics4, "oak", 84);
 
             javax.servlet.Servlet prometheus = awaitService(
@@ -117,6 +120,8 @@ public class DualMetricsReportingIT {
                 Map<String, Double> baseline = samples(initialExposition);
                 Assert.assertEquals(11.0, baseline.get("sling_operations"), 0);
                 Assert.assertEquals(17.0, baseline.get("other_operations"), 0);
+                String unnamedCounter = Collector.sanitizeMetricName(unnamed + "_operations");
+                Assert.assertEquals(29.0, baseline.get(unnamedCounter), 0);
                 Assert.assertTrue(baseline.keySet().stream().anyMatch(name -> name.startsWith("jvm_")));
                 assertAbsentOak(baseline, render(console), print(inventory, Format.JSON), print(inventory, Format.TEXT));
 
@@ -131,6 +136,7 @@ public class DualMetricsReportingIT {
                 String exposition = scrape(prometheus);
                 Map<String, Double> mixed = samples(exposition);
                 Assert.assertTrue(mixed.keySet().containsAll(baseline.keySet()));
+                Assert.assertEquals(29.0, mixed.get(unnamedCounter), 0);
                 Assert.assertEquals(existingTypes(initialExposition), existingTypes(exposition));
                 baseline.forEach((name, value) -> {
                     if (name.startsWith("sling_") || name.startsWith("other_")) {
@@ -164,12 +170,34 @@ public class DualMetricsReportingIT {
                 Assert.assertEquals("milliseconds", timer.get("duration_units"));
                 Assert.assertEquals(250.0, ((Number) timer.get("p50")).doubleValue(), 0);
 
-                ServiceRegistration<?> legacyOak = registerProducer(metrics3, "oak", 7);
+                Object legacyRegistry = type3.getConstructor().newInstance();
+                for (var entry : Map.of("operations", 7L, "legacy_only", 23L, "document_find_count", 31L).entrySet()) {
+                    Object counter = type3.getMethod("counter", String.class).invoke(legacyRegistry, entry.getKey());
+                    counter.getClass().getMethod("inc", long.class).invoke(counter, entry.getValue());
+                }
+                ServiceRegistration<?> legacyOak = metrics3.getBundleContext().registerService(
+                        REGISTRY_CLASS, legacyRegistry, new Hashtable<>(Map.of("name", "oak")));
+                Map<String, Double> withLegacyOak =
+                        awaitScrape(prometheus, "legacy Oak metrics", data -> data.containsKey("oak_legacy_only"));
+                Assert.assertEquals(23.0, withLegacyOak.get("oak_legacy_only"), 0);
+                Assert.assertEquals(31.0, withLegacyOak.get("oak_document_find_count"), 0);
+                Assert.assertFalse(withLegacyOak.containsKey("oak_document_find{quantile=\"0.5\"}"));
+                Object fallback = type4.getConstructor().newInstance();
+                Object fallbackCounter = type4.getMethod("counter", String.class).invoke(fallback, "document_find");
+                fallbackCounter.getClass().getMethod("inc", long.class).invoke(fallbackCounter, 19L);
+                ServiceRegistration<?> fallbackOak = metrics4.getBundleContext().registerService(
+                        REGISTRY_CLASS, fallback, new Hashtable<>(Map.of("name", "oak", Constants.SERVICE_RANKING, -1)));
+                Map<String, Double> withFallback = awaitScrape(prometheus, "renderable alternate Oak reading",
+                        data -> Double.valueOf(19).equals(data.get("oak_document_find")));
+                Assert.assertEquals(31.0, withFallback.get("oak_document_find_count"), 0);
+                fallbackOak.unregister();
+                Assert.assertEquals(23, inventoryCount(inventory, "oak:legacy_only"));
                 Assert.assertEquals(84.0, samples(scrape(prometheus)).get("oak_operations"), 0);
                 Assert.assertEquals(84, inventoryCount(inventory, "oak:operations"));
                 adapter.stop();
                 awaitScrape(
                         prometheus, "legacy Oak fallback", data -> Double.valueOf(7).equals(data.get("oak_operations")));
+                Assert.assertEquals(29.0, samples(scrape(prometheus)).get(unnamedCounter), 0);
                 Assert.assertEquals(7, inventoryCount(inventory, "oak:operations"));
                 legacyOak.unregister();
                 assertAbsentOak(awaitScrape(prometheus, "legacy Oak removal", DualMetricsReportingIT::hasNoOak),

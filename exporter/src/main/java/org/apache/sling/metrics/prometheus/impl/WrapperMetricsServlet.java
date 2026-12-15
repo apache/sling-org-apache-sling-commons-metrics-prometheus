@@ -93,6 +93,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
     
     private final MetricRegistry metrics = new MetricRegistry();
     private final ReentrantLock nativeRegistryLock = new ReentrantLock();
+    private final Map<String, Map<CopyMetricRegistryListener, Metric>> nativeCandidates = new HashMap<>();
     @SuppressWarnings("squid:S2226")
     private Collector exports;
     private final Logger log = LoggerFactory.getLogger(getClass());
@@ -325,8 +326,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
         
         String name = registryName(metricRegistry, properties);
         
-        CopyMetricRegistryListener listener =
-                new CopyMetricRegistryListener(this.metrics, metricRegistry, name, nativeRegistryLock);
+        CopyMetricRegistryListener listener = new CopyMetricRegistryListener(metricRegistry, name);
         Object serviceId = properties.get(SERVICE_ID);
         if (serviceId instanceof Long) {
             nativePrefixes.put((Long) serviceId, name);
@@ -390,22 +390,16 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
     }
     
-    static class CopyMetricRegistryListener implements MetricRegistryListener {
+    private final class CopyMetricRegistryListener implements MetricRegistryListener {
 
-        private static final Logger LOG = LoggerFactory.getLogger(CopyMetricRegistryListener.class);
-        private final MetricRegistry parent;
         private final MetricRegistry child;
         private final String name;
-        private final ReentrantLock registryLock;
-        private final Map<String, Metric> owned = new HashMap<>();
+        private final Set<String> contributed = new HashSet<>();
         private boolean stopped;
 
-        private CopyMetricRegistryListener(
-                MetricRegistry parent, MetricRegistry child, String name, ReentrantLock registryLock) {
-            this.parent = parent;
+        private CopyMetricRegistryListener(MetricRegistry child, String name) {
             this.child = child;
             this.name = name;
-            this.registryLock = registryLock;
         }
         
         public void start() {
@@ -419,13 +413,13 @@ public class WrapperMetricsServlet extends MetricsServlet {
         
         public void stop() {
             child.removeListener(this);
-            registryLock.lock();
+            nativeRegistryLock.lock();
             try {
                 stopped = true;
-                owned.forEach(this::removeOwned);
-                owned.clear();
+                contributed.forEach(this::removeCandidate);
+                contributed.clear();
             } finally {
-                registryLock.unlock();
+                nativeRegistryLock.unlock();
             }
         }
 
@@ -482,39 +476,52 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
 
         private void addMetric(String metricName, Metric m) {
-            registryLock.lock();
+            nativeRegistryLock.lock();
             try {
                 if (stopped) {
                     return;
                 }
                 String qualifiedName = getMetricName(metricName);
-                if (parent.getMetrics().containsKey(qualifiedName)) {
-                    LOG.debug("Metric {} already has a native registry owner", qualifiedName);
+                Map<CopyMetricRegistryListener, Metric> candidates =
+                        nativeCandidates.computeIfAbsent(qualifiedName, key -> new LinkedHashMap<>());
+                if (candidates.containsKey(this)) {
                     return;
                 }
-                parent.register(qualifiedName, m);
-                owned.put(metricName, m);
+                if (candidates.isEmpty()) {
+                    metrics.register(qualifiedName, m);
+                } else {
+                    log.debug("Metric {} already has a native registry owner", qualifiedName);
+                }
+                candidates.put(this, m);
+                contributed.add(qualifiedName);
             } finally {
-                registryLock.unlock();
+                nativeRegistryLock.unlock();
             }
         }
 
         private void removeMetric(String metricName) {
-            registryLock.lock();
+            nativeRegistryLock.lock();
             try {
-                Metric metric = owned.remove(metricName);
-                if (metric != null) {
-                    removeOwned(metricName, metric);
+                String qualifiedName = getMetricName(metricName);
+                if (contributed.remove(qualifiedName)) {
+                    removeCandidate(qualifiedName);
                 }
             } finally {
-                registryLock.unlock();
+                nativeRegistryLock.unlock();
             }
         }
 
-        private void removeOwned(String name, Metric metric) {
-            String qualifiedName = getMetricName(name);
-            if (parent.getMetrics().get(qualifiedName) == metric) {
-                parent.remove(qualifiedName);
+        private void removeCandidate(String qualifiedName) {
+            Map<CopyMetricRegistryListener, Metric> candidates = nativeCandidates.get(qualifiedName);
+            boolean winning = candidates.keySet().iterator().next() == this;
+            candidates.remove(this);
+            if (winning) {
+                metrics.remove(qualifiedName);
+            }
+            if (candidates.isEmpty()) {
+                nativeCandidates.remove(qualifiedName);
+            } else if (winning) {
+                metrics.register(qualifiedName, candidates.values().iterator().next());
             }
         }
 

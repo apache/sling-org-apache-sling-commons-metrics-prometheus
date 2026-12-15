@@ -61,7 +61,10 @@ through the view. Without an active companion, `/metrics` uses the standalone
 Metrics 3 collector. A renderable Metrics 4 reading takes precedence over a
 Metrics 3 reading for the same instrument. If the companion stops, the legacy
 value can reappear under the same series name; that can look like a counter reset.
-A failed shared-view scrape returns an error rather than publishing partial data.
+An unhandled collection failure returns an error rather than publishing partial data,
+with or without the companion. Individual readings that cannot be rendered can
+still fall back to another source. A conflicting sample from another native family
+can also prevent a Metrics 4 family from being emitted.
 Use one shared simpleclient package provider for both Prometheus bundles.
 
 The companion also exposes Metrics 4 registries to the Sling Web Console. The

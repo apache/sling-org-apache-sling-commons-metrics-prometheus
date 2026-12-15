@@ -181,6 +181,32 @@ public class WrapperMetricsServletTest {
         }
     }
 
+    /** Removing the winner promotes a still-bound duplicate, including metrics added after bind. */
+    @Test
+    public void promotesDuplicateWhenWinningRegistryDropsItsMetric() {
+        MetricRegistry first = new MetricRegistry();
+        MetricRegistry second = new MetricRegistry();
+        first.counter("requests").inc(7);
+        Map<String, Object> properties = Map.of("name", "duplicate");
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        CollectorRegistry exposition = CollectorRegistry.defaultRegistry;
+        try {
+            servlet.bindMetricRegistry(first, properties);
+            servlet.bindMetricRegistry(second, properties);
+            second.counter("requests").inc(11);
+            Assert.assertEquals(7, exposition.getSampleValue("duplicate_requests"), 0);
+            first.remove("requests");
+            Assert.assertEquals(11, exposition.getSampleValue("duplicate_requests"), 0);
+            first.counter("requests").inc(17);
+            servlet.unbindMetricRegistry(second, properties);
+            Assert.assertEquals(17, exposition.getSampleValue("duplicate_requests"), 0);
+        } finally {
+            servlet.unbindMetricRegistry(second, properties);
+            servlet.unbindMetricRegistry(first, properties);
+            servlet.deactivate();
+        }
+    }
+
     /** Extension precedence compares complete label sets, irrespective of label ordering. */
     @Test
     public void rejectsDuplicateExtensionSamplesWithoutHidingOtherLabelSets() {

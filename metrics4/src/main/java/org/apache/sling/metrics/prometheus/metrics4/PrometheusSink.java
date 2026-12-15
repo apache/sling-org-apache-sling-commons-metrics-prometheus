@@ -67,54 +67,57 @@ final class PrometheusSink implements MetricSource.Sink {
             return;
         }
         if (reading instanceof Number number) {
-            addScalar(name, Collector.Type.GAUGE, number.doubleValue());
+            addScalar(name, type, "", Collector.Type.GAUGE, number.doubleValue());
         } else if (reading instanceof Boolean state) {
-            addScalar(name, Collector.Type.GAUGE, state ? 1 : 0);
+            addScalar(name, type, "", Collector.Type.GAUGE, state ? 1 : 0);
         }
     }
 
     /** {@inheritDoc} */
     @Override
     public void counter(String name, String type, long count) {
-        addScalar(name, Collector.Type.GAUGE, count);
+        addScalar(name, type, "", Collector.Type.GAUGE, count);
     }
 
     /** {@inheritDoc} */
     @Override
     public void meter(String name, String type, long count, Optional<MetricSource.Rates> rates) {
-        addScalar(name + "_total", Collector.Type.COUNTER, count);
+        addScalar(name, type, "_total", Collector.Type.COUNTER, count);
     }
 
     /** {@inheritDoc} */
     @Override
     public void histogram(String name, String type, long count, MetricSource.Distribution distribution) {
-        addSummary(name, count, distribution, 1);
+        addSummary(name, type, count, distribution, 1);
     }
 
     /** {@inheritDoc} */
     @Override
     public void timer(String name, String type, long count, Optional<MetricSource.Rates> rates,
             MetricSource.Distribution distribution, TimeUnit unit) {
-        addSummary(name, count, distribution, unit.toNanos(1) / Collector.NANOSECONDS_PER_SECOND);
+        addSummary(name, type, count, distribution, unit.toNanos(1) / Collector.NANOSECONDS_PER_SECOND);
     }
 
-    private void addScalar(String name, Collector.Type type, double value) {
-        String qualifiedName = Collector.sanitizeMetricName(prefix + name);
-        addFamily(qualifiedName, type, List.of(new Sample(qualifiedName, List.of(), List.of(), value)));
+    private void addScalar(String name, String metricType, String suffix, Collector.Type type, double value) {
+        String qualified = prefix + name;
+        String sample = Collector.sanitizeMetricName(qualified + suffix);
+        family = new MetricFamilySamples(sample, type, help(qualified, metricType),
+                List.of(new Sample(sample, List.of(), List.of(), value)));
     }
 
-    private void addSummary(String name, long count, MetricSource.Distribution distribution, double scale) {
-        String qualifiedName = Collector.sanitizeMetricName(prefix + name);
+    private void addSummary(String name, String type, long count, MetricSource.Distribution distribution, double scale) {
+        String qualified = prefix + name;
+        String qualifiedName = Collector.sanitizeMetricName(qualified);
         List<Sample> samples = new ArrayList<>();
         for (double fraction : QUANTILES) {
             distribution.quantile(fraction).ifPresent(value -> samples.add(
                     new Sample(qualifiedName, List.of("quantile"), List.of(Double.toString(fraction)), value * scale)));
         }
         samples.add(new Sample(qualifiedName + "_count", List.of(), List.of(), count));
-        addFamily(qualifiedName, Collector.Type.SUMMARY, samples);
+        family = new MetricFamilySamples(qualifiedName, Collector.Type.SUMMARY, help(qualified, type), samples);
     }
 
-    private void addFamily(String name, Collector.Type type, List<Sample> samples) {
-        family = new MetricFamilySamples(name, type, "Dropwizard metric " + name, samples);
+    private static String help(String rawName, String type) {
+        return "Generated from Dropwizard metric import (metric=" + rawName + ", type=" + type + ")";
     }
 }

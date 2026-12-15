@@ -140,6 +140,8 @@ public class DualMetricsReportingIT {
                 Assert.assertTrue(mixed.keySet().containsAll(baseline.keySet()));
                 Assert.assertEquals(29.0, mixed.get(unnamedCounter), 0);
                 Assert.assertEquals(existingTypes(initialExposition), existingTypes(exposition));
+                Assert.assertEquals(initialExposition.lines().filter(line -> line.startsWith("# HELP sling_")).sorted().toList(),
+                        exposition.lines().filter(line -> line.startsWith("# HELP sling_")).sorted().toList());
                 baseline.forEach((name, value) -> {
                     if (name.startsWith("sling_") || name.startsWith("other_")) {
                         Assert.assertEquals(name, value, mixed.get(name));

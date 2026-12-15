@@ -15,8 +15,11 @@
  */
 package org.apache.sling.metrics.prometheus.impl;
 
+import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -25,7 +28,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-import javax.servlet.ServletException;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
@@ -151,6 +153,34 @@ public class WrapperMetricsServletTest {
         }
     }
 
+    /** A duplicate child must not remove the metric contributed by the first child. */
+    @Test
+    public void preservesWinningRegistryWhenDuplicateRegistryUnbinds() {
+        MetricRegistry first = new MetricRegistry();
+        MetricRegistry second = new MetricRegistry();
+        first.counter("requests").inc(7);
+        second.counter("requests").inc(11);
+        second.counter("other").inc(13);
+        Map<String, Object> properties = Map.of("name", "duplicate");
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        CollectorRegistry exposition = CollectorRegistry.defaultRegistry;
+        try {
+            servlet.bindMetricRegistry(first, properties);
+            servlet.bindMetricRegistry(second, properties);
+            Assert.assertEquals(7, exposition.getSampleValue("duplicate_requests"), 0);
+            Assert.assertEquals(13, exposition.getSampleValue("duplicate_other"), 0);
+            second.remove("requests");
+            second.counter("requests").inc(17);
+            servlet.unbindMetricRegistry(second, properties);
+            Assert.assertEquals(7, exposition.getSampleValue("duplicate_requests"), 0);
+            Assert.assertNull(exposition.getSampleValue("duplicate_other"));
+        } finally {
+            servlet.unbindMetricRegistry(second, properties);
+            servlet.unbindMetricRegistry(first, properties);
+            servlet.deactivate();
+        }
+    }
+
     /** Extension precedence compares complete label sets, irrespective of label ordering. */
     @Test
     public void rejectsDuplicateExtensionSamplesWithoutHidingOtherLabelSets() {
@@ -249,9 +279,9 @@ public class WrapperMetricsServletTest {
         }
     }
 
-    /** A collector failure must reach the container before the servlet commits a response. */
+    /** A collection failure must return an error without starting the metrics response. */
     @Test
-    public void failsBeforeOpeningTheScrapeResponse() {
+    public void failsBeforeOpeningTheScrapeResponse() throws Exception {
         IllegalStateException failure = new IllegalStateException("test collection failure");
         AtomicBoolean fail = new AtomicBoolean();
         Collector collector = new Collector() {
@@ -260,6 +290,7 @@ public class WrapperMetricsServletTest {
                 if (fail.get()) {
                     throw failure;
                 }
+
                 return List.of(new MetricFamilySamples("test_metric", Type.GAUGE, "test",
                         List.of(sample("test_metric", 1))));
             }
@@ -267,19 +298,101 @@ public class WrapperMetricsServletTest {
         HttpServletRequest request = (HttpServletRequest) Proxy.newProxyInstance(
                 HttpServletRequest.class.getClassLoader(), new Class<?>[] {HttpServletRequest.class},
                 (proxy, method, args) -> null);
+        AtomicInteger status = new AtomicInteger();
         HttpServletResponse response = (HttpServletResponse) Proxy.newProxyInstance(
                 HttpServletResponse.class.getClassLoader(), new Class<?>[] {HttpServletResponse.class},
                 (proxy, method, args) -> {
+                    if ("sendError".equals(method.getName())) {
+                        status.set((Integer) args[0]);
+                        return null;
+                    }
+                    if ("isCommitted".equals(method.getName())) {
+                        return false;
+                    }
                     throw new AssertionError("Unexpected response call: " + method.getName());
                 });
         WrapperMetricsServlet servlet = new WrapperMetricsServlet();
         CollectorRegistry.defaultRegistry.register(collector);
         try {
             fail.set(true);
-            Assert.assertSame(failure, Assert.assertThrows(ServletException.class,
-                    () -> servlet.doGet(request, response)).getCause());
+            servlet.doGet(request, response);
+            Assert.assertEquals(500, status.get());
         } finally {
             CollectorRegistry.defaultRegistry.unregister(collector);
+            servlet.deactivate();
+        }
+    }
+
+    /** A successful scrape preserves filtering and the installed servlet's content negotiation. */
+    @Test
+    public void servesFilteredScrapeInTheRequestedFormat() throws Exception {
+        class DescribedCollector extends Collector implements Collector.Describable {
+            @Override
+            public List<MetricFamilySamples> collect() {
+                return List.of(
+                        new MetricFamilySamples("filtered_included", Type.GAUGE, "test",
+                                new ArrayList<>(List.of(sample("filtered_included", 7)))),
+                        new MetricFamilySamples("filtered_excluded", Type.GAUGE, "test",
+                                new ArrayList<>(List.of(sample("filtered_excluded", 9)))));
+            }
+
+            @Override
+            public List<MetricFamilySamples> describe() {
+                return collect();
+            }
+        }
+        Collector described = new DescribedCollector().register();
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        StringWriter text = new StringWriter();
+        AtomicReference<String> contentType = new AtomicReference<>();
+        HttpServletRequest request = (HttpServletRequest) Proxy.newProxyInstance(
+                HttpServletRequest.class.getClassLoader(), new Class<?>[] {HttpServletRequest.class},
+                (proxy, method, args) -> {
+                    if ("getParameterValues".equals(method.getName())) {
+                        return new String[] {"filtered_included"};
+                    }
+                    return "getHeader".equals(method.getName()) ? "application/openmetrics-text" : null;
+                });
+        HttpServletResponse response = (HttpServletResponse) Proxy.newProxyInstance(
+                HttpServletResponse.class.getClassLoader(), new Class<?>[] {HttpServletResponse.class},
+                (proxy, method, args) -> {
+                    if ("getWriter".equals(method.getName())) {
+                        return new PrintWriter(text);
+                    }
+                    if ("setContentType".equals(method.getName())) {
+                        contentType.set((String) args[0]);
+                    }
+                    return null;
+                });
+        try {
+            servlet.doGet(request, response);
+            boolean negotiates = Arrays.stream(TextFormat.class.getMethods())
+                    .anyMatch(method -> "chooseContentType".equals(method.getName()));
+            Assert.assertEquals(negotiates, contentType.get().startsWith("application/openmetrics-text"));
+            Assert.assertTrue(text.toString().contains("filtered_included 7.0"));
+            Assert.assertFalse(text.toString().contains("filtered_excluded"));
+        } finally {
+            CollectorRegistry.defaultRegistry.unregister(described);
+            servlet.deactivate();
+        }
+    }
+
+    /** A preferred meter keeps the same name when simpleclient normalizes counter families. */
+    @Test
+    public void preservesMeterPrecedenceAcrossFamilyNamingConventions() {
+        MetricRegistry registry = new MetricRegistry();
+        registry.meter("events").mark(7);
+        Map<String, Object> properties = Map.of("name", "oak");
+        MetricFamilySamples projection = new MetricFamilySamples("oak_events_total", Type.COUNTER, "preferred",
+                List.of(sample("oak_events_total", 11)));
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        try {
+            servlet.bindMetricRegistry(registry, properties);
+            Assert.assertEquals(List.of(projection), servlet.collectView(List.of(), (names, offer) -> {
+                Assert.assertTrue(offer.test(null, () -> projection));
+            }));
+        } finally {
+            servlet.unbindMetricRegistry(registry, properties);
             servlet.deactivate();
         }
     }

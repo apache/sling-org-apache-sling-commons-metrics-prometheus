@@ -58,7 +58,13 @@ Dropwizard `metrics-core` 4.x to the same OSGi framework. Upgrade Sling Commons
 Metrics to a build containing the SLING-11500 reporting API before installing
 the Java 17 companion. When the companion is active, `/metrics` reads both versions
 through the view. Without an active companion, `/metrics` uses the standalone
-Metrics 3 collector. The companion also exposes Metrics 4 registries to the Sling Web Console. The
+Metrics 3 collector. A renderable Metrics 4 reading takes precedence over a
+Metrics 3 reading for the same instrument. If the companion stops, the legacy
+value can reappear under the same series name; that can look like a counter reset.
+A failed shared-view scrape returns an error rather than publishing partial data.
+Use one shared simpleclient package provider for both Prometheus bundles.
+
+The companion also exposes Metrics 4 registries to the Sling Web Console. The
 Web Console path requires Jakarta Servlet and the Felix Inventory API, separate
 from the `javax.servlet` API used by `/metrics`. After deployment, check for a
 known series from each Metrics version in the same `/metrics` scrape.

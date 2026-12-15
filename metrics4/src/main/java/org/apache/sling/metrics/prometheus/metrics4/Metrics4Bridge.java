@@ -57,7 +57,16 @@ public final class Metrics4Bridge
         }
         this.view = view;
         tracker = new ServiceTracker<>(context, MetricRegistry.class, new RegistryServices(context));
-        tracker.open();
+        try {
+            tracker.open();
+        } catch (RuntimeException | LinkageError failure) {
+            try {
+                tracker.close();
+            } catch (RuntimeException | LinkageError cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
     }
 
     @Deactivate

@@ -23,6 +23,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.codahale.metrics.MetricRegistry;
 import org.apache.felix.framework.FrameworkFactory;
@@ -31,6 +32,8 @@ import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.AdditionalAnswers;
+import org.mockito.Mockito;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
 import org.osgi.framework.ServiceEvent;
@@ -115,6 +118,36 @@ public class Metrics4BridgeTest {
             } finally {
                 bridge.deactivate();
             }
+        } finally {
+            framework.stop();
+            framework.waitForStop(TimeUnit.SECONDS.toMillis(10));
+        }
+    }
+
+    /** A failed activation withdraws sources published before the failure. */
+    @Test
+    public void closesTrackerAfterPartialActivation() throws Exception {
+        Framework framework = startFramework();
+        try {
+            BundleContext context = framework.getBundleContext();
+            registerCounter(context, 3, named("first"));
+            registerCounter(context, 7, named("second"));
+            BundleContext failing = Mockito.mock(BundleContext.class, AdditionalAnswers.delegatesTo(context));
+            AtomicInteger registrations = new AtomicInteger();
+            IllegalStateException failure = new IllegalStateException("test registration failure");
+            Mockito.doAnswer(invocation -> {
+                if (registrations.incrementAndGet() == 2) {
+                    throw failure;
+                }
+                MetricSource source = invocation.getArgument(1);
+                return context.registerService(MetricSource.class, source, invocation.getArgument(2));
+            }).when(failing).registerService(Mockito.eq(MetricSource.class), Mockito.any(MetricSource.class),
+                    Mockito.any());
+
+            Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class,
+                    () -> new Metrics4Bridge(failing, reader -> { })));
+            registerCounter(context, 11, named("later"));
+            Assert.assertTrue(context.getServiceReferences(MetricSource.class, null).isEmpty());
         } finally {
             framework.stop();
             framework.waitForStop(TimeUnit.SECONDS.toMillis(10));

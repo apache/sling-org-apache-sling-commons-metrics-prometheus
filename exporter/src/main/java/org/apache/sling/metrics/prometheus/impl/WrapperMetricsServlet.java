@@ -17,10 +17,10 @@
 package org.apache.sling.metrics.prometheus.impl;
 
 import java.io.IOException;
-import java.io.PrintWriter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
@@ -72,7 +73,6 @@ import io.prometheus.client.Collector.MetricFamilySamples.Sample;
 import io.prometheus.client.CollectorRegistry;
 import io.prometheus.client.dropwizard.DropwizardExports;
 import io.prometheus.client.exporter.MetricsServlet;
-import io.prometheus.client.exporter.common.TextFormat;
 
 /**
  * Exports metrics taking into account multiple registry instances
@@ -105,9 +105,8 @@ public class WrapperMetricsServlet extends MetricsServlet {
             policy = ReferencePolicy.DYNAMIC)
     private final List<Collector> additionalCollectors = new CopyOnWriteArrayList<>();
 
-    @Reference(service = BiConsumer.class, target = "(sling.metrics.prometheus.view=true)",
-            cardinality = ReferenceCardinality.OPTIONAL, policy = ReferencePolicy.DYNAMIC)
-    private volatile BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>> viewCollector;
+    private final AtomicReference<BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>>>
+            viewCollector = new AtomicReference<>();
 
     @Activate
     public WrapperMetricsServlet() {
@@ -123,24 +122,55 @@ public class WrapperMetricsServlet extends MetricsServlet {
 
     /** Collects all requested families before opening the response writer. */
     @Override
-    protected void doGet(HttpServletRequest request, HttpServletResponse response)
-            throws ServletException, IOException {
+    protected void doGet(HttpServletRequest request, HttpServletResponse response) {
         String[] names = request.getParameterValues("name[]");
         Set<String> filter = names == null ? Collections.emptySet() : new HashSet<>(Arrays.asList(names));
-        List<MetricFamilySamples> families;
         try {
-            families = Collections.list(CollectorRegistry.defaultRegistry.filteredMetricFamilySamples(filter));
-        } catch (RuntimeException | LinkageError e) {
-            throw new ServletException("Unable to collect Prometheus metrics", e);
+            List<MetricFamilySamples> families =
+                    Collections.list(CollectorRegistry.defaultRegistry.filteredMetricFamilySamples(filter));
+            new ScrapeResponse(families).write(request, response);
+        } catch (RuntimeException | LinkageError | ServletException | IOException e) {
+            log.warn("Unable to serve Prometheus metrics", e);
+            if (!response.isCommitted()) {
+                try {
+                    response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+                } catch (IOException writeFailure) {
+                    log.debug("Unable to write the Prometheus error response", writeFailure);
+                }
+            }
         }
-        response.setContentType(TextFormat.CONTENT_TYPE_004);
-        try (PrintWriter writer = response.getWriter()) {
-            TextFormat.write004(writer, Collections.enumeration(families));
+    }
+
+    @Reference(service = BiConsumer.class, target = "(sling.metrics.prometheus.view=true)",
+            cardinality = ReferenceCardinality.OPTIONAL, policy = ReferencePolicy.DYNAMIC)
+    void bindViewCollector(BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>> collector) {
+        viewCollector.set(collector);
+    }
+
+    void unbindViewCollector(BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>> collector) {
+        viewCollector.compareAndSet(collector, null);
+    }
+
+    private static final class ScrapeResponse extends MetricsServlet {
+        private static final long serialVersionUID = 1L;
+
+        private ScrapeResponse(List<MetricFamilySamples> families) {
+            super(new CollectorRegistry(false) {
+                @Override
+                public Enumeration<MetricFamilySamples> filteredMetricFamilySamples(Set<String> names) {
+                    return Collections.enumeration(families);
+                }
+            });
+        }
+
+        private void write(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+            super.doGet(request, response);
         }
     }
 
     List<MetricFamilySamples> collectFamilies(Collector nativeExports, List<Collector> extensions) {
-        var shared = viewCollector;
+        var shared = viewCollector.get();
         if (shared != null) {
             return collectView(extensions, shared);
         }
@@ -241,7 +271,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
         private boolean addProjection(MetricFamilySamples family) {
             return addFamily(family, families, emitted, sample -> {
                 NativeClaim claim = nativeClaims.get(sample.name);
-                if (!sample.labelNames.isEmpty() || claim == null || claim.family.equals(family.name)
+                if (!sample.labelNames.isEmpty() || claim == null || claim.matchesFamily(family)
                         || families.containsKey(claim.family)) {
                     return false;
                 }
@@ -273,6 +303,11 @@ public class WrapperMetricsServlet extends MetricsServlet {
             this.family = family;
             this.metric = metric;
         }
+
+        private boolean matchesFamily(MetricFamilySamples candidate) {
+            return family.equals(candidate.name) || metric instanceof Meter && candidate.type == Collector.Type.COUNTER
+                    && family.equals(candidate.name + "_total");
+        }
     }
 
     @Deactivate
@@ -289,11 +324,18 @@ public class WrapperMetricsServlet extends MetricsServlet {
         String name = registryName(metricRegistry, properties);
         
         CopyMetricRegistryListener listener = new CopyMetricRegistryListener(this.metrics, metricRegistry, name);
-        listener.start();
-        childRegistries.put(metricRegistry, listener);
         Object serviceId = properties.get(SERVICE_ID);
         if (serviceId instanceof Long) {
             nativePrefixes.put((Long) serviceId, name);
+        }
+        try {
+            listener.start();
+            childRegistries.put(metricRegistry, listener);
+        } catch (RuntimeException | LinkageError failure) {
+            if (serviceId instanceof Long) {
+                nativePrefixes.remove(serviceId, name);
+            }
+            throw failure;
         }
         log.info("Bound Metrics Registry {} ", name);
     }
@@ -301,13 +343,12 @@ public class WrapperMetricsServlet extends MetricsServlet {
     void unbindMetricRegistry(MetricRegistry metricRegistry, Map<String, Object> properties) {
         String name = registryName(metricRegistry, properties);
         Object serviceId = properties.get(SERVICE_ID);
-        if (serviceId instanceof Long) {
-            nativePrefixes.remove(serviceId);
-        }
-        
         CopyMetricRegistryListener metricRegistryListener = childRegistries.remove(metricRegistry);
         if (metricRegistryListener != null)
             metricRegistryListener.stop();
+        if (serviceId instanceof Long) {
+            nativePrefixes.remove(serviceId);
+        }
         log.info("Unbound Metrics Registry {} ", name);
     }
 
@@ -348,9 +389,12 @@ public class WrapperMetricsServlet extends MetricsServlet {
     
     static class CopyMetricRegistryListener implements MetricRegistryListener {
 
-        private MetricRegistry parent;
-        private MetricRegistry child;
-        private String name;
+        private static final Logger LOG = LoggerFactory.getLogger(CopyMetricRegistryListener.class);
+        private final MetricRegistry parent;
+        private final MetricRegistry child;
+        private final String name;
+        private final Map<String, Metric> owned = new HashMap<>();
+        private boolean stopped;
 
         public CopyMetricRegistryListener(MetricRegistry parent, MetricRegistry child, String name) {
             this.parent = parent;
@@ -359,12 +403,21 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
         
         public void start() {
-            child.addListener(this);
+            try {
+                child.addListener(this);
+            } catch (RuntimeException | LinkageError failure) {
+                stop();
+                throw failure;
+            }
         }
         
         public void stop() {
             child.removeListener(this);
-            child.getMetrics().keySet().forEach(this::removeMetric);
+            synchronized (parent) {
+                stopped = true;
+                owned.forEach(this::removeOwned);
+                owned.clear();
+            }
         }
 
         @Override
@@ -420,11 +473,34 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
 
         private void addMetric(String metricName, Metric m) {
-            parent.register(getMetricName(metricName), m);
+            synchronized (parent) {
+                if (stopped) {
+                    return;
+                }
+                String qualifiedName = getMetricName(metricName);
+                if (parent.getMetrics().containsKey(qualifiedName)) {
+                    LOG.debug("Metric {} already has a native registry owner", qualifiedName);
+                    return;
+                }
+                parent.register(qualifiedName, m);
+                owned.put(metricName, m);
+            }
         }
 
         private void removeMetric(String metricName) {
-            parent.remove(getMetricName(metricName));
+            synchronized (parent) {
+                Metric metric = owned.remove(metricName);
+                if (metric != null) {
+                    removeOwned(metricName, metric);
+                }
+            }
+        }
+
+        private void removeOwned(String name, Metric metric) {
+            String qualifiedName = getMetricName(name);
+            if (parent.getMetrics().get(qualifiedName) == metric) {
+                parent.remove(qualifiedName);
+            }
         }
 
         private String getMetricName(String metricName) {

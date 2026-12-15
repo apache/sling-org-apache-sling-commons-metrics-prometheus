@@ -16,10 +16,18 @@
 package org.apache.sling.metrics.prometheus.impl;
 
 import java.io.StringWriter;
+import java.lang.reflect.Proxy;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
 
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.MetricRegistry;
@@ -166,6 +174,112 @@ public class WrapperMetricsServletTest {
             Assert.assertEquals("operations_count", families.get(1).name);
             Assert.assertEquals(List.of(distinct), families.get(1).samples);
         } finally {
+            servlet.deactivate();
+        }
+    }
+
+    /** Existing extensions still override a native family reported through the shared view. */
+    @Test
+    public void preservesExtensionPrecedenceWithView() {
+        MetricFamilySamples extension = new MetricFamilySamples("oak_operations", Type.GAUGE, "extension",
+                List.of(sample("oak_operations", 11)));
+        MetricFamilySamples nativeFamily = new MetricFamilySamples("oak_operations", Type.GAUGE, "native",
+                List.of(sample("oak_operations", 3)));
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        try {
+            Assert.assertEquals(List.of(extension), servlet.collectView(List.of(fixed(List.of(extension))),
+                    (names, offer) -> Assert.assertTrue(offer.test("oak_operations", () -> nativeFamily))));
+        } finally {
+            servlet.deactivate();
+        }
+    }
+
+    /** Only a renderable native gauge reserves its sample, and the scrape never reads it twice. */
+    @Test
+    public void resolvesContestedGaugeOnlyOncePerScrape() {
+        AtomicInteger reads = new AtomicInteger();
+        AtomicReference<Object> value = new AtomicReference<>("not numeric");
+        MetricRegistry registry = new MetricRegistry();
+        registry.register("latency_count", (Gauge<Object>) () -> {
+            reads.incrementAndGet();
+            return value.get();
+        });
+        Map<String, Object> properties = Map.of("name", "oak");
+        MetricFamilySamples summary = new MetricFamilySamples("oak_latency", Type.SUMMARY, "projected",
+                List.of(sample("oak_latency_count", 19)));
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        try {
+            servlet.bindMetricRegistry(registry, properties);
+            Assert.assertEquals(List.of(summary), servlet.collectView(List.of(), (names, offer) -> {
+                Assert.assertTrue(offer.test(null, () -> summary));
+                Assert.assertFalse(offer.test("oak_latency_count", () -> {
+                    throw new AssertionError("Native gauge was already evaluated");
+                }));
+            }));
+            Assert.assertEquals(1, reads.get());
+
+            value.set(7);
+            List<MetricFamilySamples> families = servlet.collectView(List.of(), (names, offer) -> {
+                registry.remove("latency_count");
+                Assert.assertFalse(offer.test(null, () -> summary));
+            });
+            Assert.assertEquals(1, families.size());
+            Assert.assertEquals(List.of(sample("oak_latency_count", 7)), families.get(0).samples);
+            Assert.assertEquals(2, reads.get());
+        } finally {
+            servlet.unbindMetricRegistry(registry, properties);
+            servlet.deactivate();
+        }
+    }
+
+    /** An unexpected collector failure must not complete a shared scrape with partial results. */
+    @Test
+    public void propagatesSharedViewFailureAfterPartialCollection() {
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        try {
+            IllegalStateException failure = new IllegalStateException("test view failure");
+            Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class,
+                    () -> servlet.collectView(List.of(), (names, offer) -> {
+                        offer.test(null, () -> new MetricFamilySamples("partial", Type.GAUGE, "test",
+                                List.of(sample("partial", 1))));
+                        throw failure;
+                    })));
+        } finally {
+            servlet.deactivate();
+        }
+    }
+
+    /** A collector failure must reach the container before the servlet commits a response. */
+    @Test
+    public void failsBeforeOpeningTheScrapeResponse() {
+        IllegalStateException failure = new IllegalStateException("test collection failure");
+        AtomicBoolean fail = new AtomicBoolean();
+        Collector collector = new Collector() {
+            @Override
+            public List<MetricFamilySamples> collect() {
+                if (fail.get()) {
+                    throw failure;
+                }
+                return List.of(new MetricFamilySamples("test_metric", Type.GAUGE, "test",
+                        List.of(sample("test_metric", 1))));
+            }
+        };
+        HttpServletRequest request = (HttpServletRequest) Proxy.newProxyInstance(
+                HttpServletRequest.class.getClassLoader(), new Class<?>[] {HttpServletRequest.class},
+                (proxy, method, args) -> null);
+        HttpServletResponse response = (HttpServletResponse) Proxy.newProxyInstance(
+                HttpServletResponse.class.getClassLoader(), new Class<?>[] {HttpServletResponse.class},
+                (proxy, method, args) -> {
+                    throw new AssertionError("Unexpected response call: " + method.getName());
+                });
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        CollectorRegistry.defaultRegistry.register(collector);
+        try {
+            fail.set(true);
+            Assert.assertSame(failure, Assert.assertThrows(ServletException.class,
+                    () -> servlet.doGet(request, response)).getCause());
+        } finally {
+            CollectorRegistry.defaultRegistry.unregister(collector);
             servlet.deactivate();
         }
     }

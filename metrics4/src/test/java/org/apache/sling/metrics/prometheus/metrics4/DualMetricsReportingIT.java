@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
 import com.codahale.metrics.MetricRegistry;
@@ -69,12 +70,13 @@ public class DualMetricsReportingIT {
                 Constants.FRAMEWORK_SYSTEMPACKAGES_EXTRA,
                 "javax.servlet;version=3.1,javax.servlet.http;version=3.1,"
                         + "jakarta.servlet;version=6.1,jakarta.servlet.http;version=6.1,"
-                        + "org.apache.felix.inventory;version=1.0,org.slf4j;version=1.7.32",
+                        + "org.apache.felix.inventory;version=1.0",
                 Constants.FRAMEWORK_SYSTEMCAPABILITIES_EXTRA,
                 "osgi.implementation;osgi.implementation=osgi.http;version:Version=1.1.0"));
         framework.start();
         try {
             BundleContext context = framework.getBundleContext();
+            install(context, bundlePath("commons.slf4j.bundle"));
             Bundle metrics3 = install(context, bundlePath("metrics3.bundle"));
             for (Class<?> dependency : List.of(Function.class, Promise.class, ComponentContext.class,
                     ExtComponentContext.class, StringUtils.class, WriterOutputStream.class, Collector.class,
@@ -171,6 +173,12 @@ public class DualMetricsReportingIT {
                 Assert.assertEquals(250.0, ((Number) timer.get("p50")).doubleValue(), 0);
 
                 Object legacyRegistry = type3.getConstructor().newInstance();
+                AtomicInteger legacyGaugeReads = new AtomicInteger();
+                Class<?> gauge3 = metrics3.loadClass("com.codahale.metrics.Gauge");
+                Object legacyGauge = Proxy.newProxyInstance(gauge3.getClassLoader(), new Class<?>[] {gauge3},
+                        (proxy, method, args) -> legacyGaugeReads.incrementAndGet());
+                type3.getMethod("register", String.class, metrics3.loadClass("com.codahale.metrics.Metric"))
+                        .invoke(legacyRegistry, "ready", legacyGauge);
                 for (var entry : Map.of("operations", 7L, "legacy_only", 23L, "document_find_count", 31L).entrySet()) {
                     Object counter = type3.getMethod("counter", String.class).invoke(legacyRegistry, entry.getKey());
                     counter.getClass().getMethod("inc", long.class).invoke(counter, entry.getValue());
@@ -180,6 +188,7 @@ public class DualMetricsReportingIT {
                 Map<String, Double> withLegacyOak =
                         awaitScrape(prometheus, "legacy Oak metrics", data -> data.containsKey("oak_legacy_only"));
                 Assert.assertEquals(23.0, withLegacyOak.get("oak_legacy_only"), 0);
+                Assert.assertEquals(0, legacyGaugeReads.get());
                 Assert.assertEquals(31.0, withLegacyOak.get("oak_document_find_count"), 0);
                 Assert.assertFalse(withLegacyOak.containsKey("oak_document_find{quantile=\"0.5\"}"));
                 Object fallback = type4.getConstructor().newInstance();
@@ -197,6 +206,7 @@ public class DualMetricsReportingIT {
                 adapter.stop();
                 awaitScrape(
                         prometheus, "legacy Oak fallback", data -> Double.valueOf(7).equals(data.get("oak_operations")));
+                Assert.assertTrue(legacyGaugeReads.get() > 0);
                 Assert.assertEquals(29.0, samples(scrape(prometheus)).get(unnamedCounter), 0);
                 Assert.assertEquals(7, inventoryCount(inventory, "oak:operations"));
                 legacyOak.unregister();
@@ -204,6 +214,9 @@ public class DualMetricsReportingIT {
                         render(console),
                         print(inventory, Format.JSON), print(inventory, Format.TEXT));
                 Assert.assertEquals(oakRegistry, awaitReference(context, REGISTRY_CLASS, "(name=oak)"));
+                adapter.start();
+                awaitScrape(prometheus, "restarted Metrics 4 companion",
+                        data -> Double.valueOf(84).equals(data.get("oak_operations")));
             } finally {
                 prometheus.destroy();
             }

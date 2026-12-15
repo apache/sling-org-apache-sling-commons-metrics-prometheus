@@ -61,6 +61,13 @@ Import-Package: com.codahale.metrics;version="[4.0,5)",*
                                     <version>3.2.4</version>
                                     <outputDirectory>${project.build.directory}/osgi</outputDirectory>
                                 </artifactItem>
+                                <artifactItem>
+                                    <groupId>org.ops4j.pax.logging</groupId>
+                                    <artifactId>pax-logging-api</artifactId>
+                                    <version>2.3.0</version>
+                                    <outputDirectory>${project.build.directory}/osgi</outputDirectory>
+                                    <destFileName>pax-logging-api.jar</destFileName>
+                                </artifactItem>
                             </artifactItems>
                         </configuration>
                     </execution>
@@ -78,6 +85,7 @@ Import-Package: com.codahale.metrics;version="[4.0,5)",*
                 <configuration>
                     <systemPropertyVariables>
                         <metrics3.bundle>${project.build.directory}/osgi/metrics-core-3.2.4.jar</metrics3.bundle>
+                        <commons.slf4j.bundle>${project.build.directory}/osgi/pax-logging-api.jar</commons.slf4j.bundle>
                         <adapter.bundle>${project.build.directory}/${project.build.finalName}.jar</adapter.bundle>
                         <exporter.bundle>${project.basedir}/../exporter/target/org.apache.sling.commons.metrics.prometheus-${project.version}.jar</exporter.bundle>
                     </systemPropertyVariables>

@@ -15,8 +15,10 @@
 package org.apache.sling.metrics.prometheus.metrics4;
 
 import java.util.Hashtable;
-import java.util.function.Consumer;
-import java.util.function.Predicate;
+import java.util.Map;
+import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
+import java.util.function.Supplier;
 
 import com.codahale.metrics.MetricRegistry;
 import io.prometheus.client.Collector.MetricFamilySamples;
@@ -32,10 +34,14 @@ import org.osgi.service.component.annotations.Deactivate;
 import org.osgi.service.component.annotations.Reference;
 import org.osgi.util.tracker.ServiceTracker;
 import org.osgi.util.tracker.ServiceTrackerCustomizer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Publishes Metrics 4 registries for both the Sling Web Console and Prometheus. */
-@Component(service = Consumer.class, immediate = true, property = "sling.metrics.prometheus.projections:Boolean=true")
-public final class Metrics4Bridge implements Consumer<Predicate<MetricFamilySamples>> {
+@Component(service = BiConsumer.class, immediate = true, property = "sling.metrics.prometheus.view:Boolean=true")
+public final class Metrics4Bridge
+        implements BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>> {
+    private static final Logger LOG = LoggerFactory.getLogger(Metrics4Bridge.class);
     private final ServiceTracker<MetricRegistry, ServiceRegistration<MetricSource>> tracker;
     private final MetricsView view;
 
@@ -61,9 +67,9 @@ public final class Metrics4Bridge implements Consumer<Predicate<MetricFamilySamp
 
     /** {@inheritDoc} */
     @Override
-    public void accept(Predicate<MetricFamilySamples> publish) {
-        if (publish == null) {
-            throw new IllegalArgumentException("Prometheus family predicate must not be null");
+    public void accept(Map<Long, String> nativePrefixes, BiPredicate<String, Supplier<MetricFamilySamples>> publish) {
+        if (nativePrefixes == null || publish == null) {
+            throw new IllegalArgumentException("Native registry names and Prometheus family predicate are required");
         }
         view.collect(new MetricsView.Reader() {
             @Override
@@ -72,18 +78,25 @@ public final class Metrics4Bridge implements Consumer<Predicate<MetricFamilySamp
             }
 
             @Override
-            public boolean includesNativeRegistries() {
-                // The servlet already renders Metrics 3, preserving its naming and sample-collision rules.
-                return false;
-            }
-
-            @Override
             public boolean accept(String registry, ServiceReference<?> source, String name, MetricSource reading) {
-                PrometheusSink sink = new PrometheusSink(registry, publish);
-                reading.collect(sink);
-                return sink.accepted();
+                Object original = source.getProperty(MetricSource.ORIGINAL_SERVICE_ID);
+                Object serviceId = original instanceof Long ? original : source.getProperty(Constants.SERVICE_ID);
+                String nativePrefix = nativePrefixes.get(serviceId);
+                if (nativePrefix == null && registry.isEmpty()) {
+                    LOG.debug("No legacy Prometheus name for unnamed native registry {}", serviceId);
+                    return false;
+                }
+                String prefix = nativePrefix != null ? nativePrefix : registry;
+                String nativeName = nativePrefix != null && !(original instanceof Long) ? nativePrefix + "_" + name : null;
+                return publish.test(nativeName, () -> render(prefix, reading));
             }
         });
+    }
+
+    private static MetricFamilySamples render(String prefix, MetricSource reading) {
+        PrometheusSink sink = new PrometheusSink(prefix);
+        reading.collect(sink);
+        return sink.family();
     }
 
     private static Hashtable<String, Object> metadata(ServiceReference<MetricRegistry> reference) {

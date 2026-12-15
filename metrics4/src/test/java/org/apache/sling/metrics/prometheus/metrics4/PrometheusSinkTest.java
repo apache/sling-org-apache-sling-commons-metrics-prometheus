@@ -15,12 +15,8 @@
 package org.apache.sling.metrics.prometheus.metrics4;
 
 import java.io.IOException;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-import io.prometheus.client.Collector.MetricFamilySamples;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -40,31 +36,34 @@ public class PrometheusSinkTest {
     /** A failed or unsupported gauge must not hide valid numeric and boolean series. */
     @Test
     public void keepsHealthySamplesWhenAGaugeFailsOrCannotBeRepresented() {
-        Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
-        PrometheusSink sink = new PrometheusSink("oak", family -> families.putIfAbsent(family.name, family) == null);
-        sink.gauge("failing", "Gauge", () -> {
+        PrometheusSink failing = new PrometheusSink("oak");
+        failing.gauge("failing", "Gauge", () -> {
             throw new IOException("Gauge unavailable");
         });
-        sink.gauge("text", "Gauge", () -> "unrepresentable");
-        sink.gauge("ready", "Gauge", () -> 12.5);
-        sink.gauge("enabled", "Gauge", () -> false);
+        PrometheusSink text = new PrometheusSink("oak");
+        text.gauge("text", "Gauge", () -> "unrepresentable");
+        PrometheusSink ready = new PrometheusSink("oak");
+        ready.gauge("ready", "Gauge", () -> 12.5);
+        PrometheusSink enabled = new PrometheusSink("oak");
+        enabled.gauge("enabled", "Gauge", () -> false);
 
-        Assert.assertEquals(Set.of("oak_ready", "oak_enabled"), families.keySet());
-        Assert.assertEquals(12.5, families.get("oak_ready").samples.get(0).value, 0);
-        Assert.assertEquals(0.0, families.get("oak_enabled").samples.get(0).value, 0);
+        Assert.assertNull(failing.family());
+        Assert.assertNull(text.family());
+        Assert.assertEquals("oak_ready", ready.family().name);
+        Assert.assertEquals(12.5, ready.family().samples.get(0).value, 0);
+        Assert.assertEquals(0.0, enabled.family().samples.get(0).value, 0);
     }
 
     /** A cancelled gauge preserves interruption without emitting a sample. */
     @Test
     public void preservesInterruptionWhenAGaugeIsCancelled() {
-        Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
-        PrometheusSink sink = new PrometheusSink("oak", family -> families.putIfAbsent(family.name, family) == null);
+        PrometheusSink sink = new PrometheusSink("oak");
         try {
             sink.gauge("cancelled", "Gauge", () -> {
                 throw new InterruptedException("Gauge interrupted");
             });
             Assert.assertTrue(Thread.currentThread().isInterrupted());
-            Assert.assertTrue(families.isEmpty());
+            Assert.assertNull(sink.family());
         } finally {
             Thread.interrupted();
         }

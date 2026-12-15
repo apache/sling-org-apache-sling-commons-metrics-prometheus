@@ -19,7 +19,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Predicate;
 
 import io.prometheus.client.Collector;
 import io.prometheus.client.Collector.MetricFamilySamples;
@@ -34,16 +33,14 @@ final class PrometheusSink implements MetricSource.Sink {
     private static final WarningLimiter GAUGE_WARNINGS = new WarningLimiter();
     private static final List<Double> QUANTILES = List.of(0.5, 0.75, 0.95, 0.98, 0.99, 0.999);
     private final String prefix;
-    private final Predicate<MetricFamilySamples> publish;
-    private boolean accepted;
+    private MetricFamilySamples family;
 
-    PrometheusSink(String registryName, Predicate<MetricFamilySamples> publish) {
+    PrometheusSink(String registryName) {
         this.prefix = registryName + "_";
-        this.publish = publish;
     }
 
-    boolean accepted() {
-        return accepted;
+    MetricFamilySamples family() {
+        return family;
     }
 
     /** {@inheritDoc} */
@@ -118,6 +115,6 @@ final class PrometheusSink implements MetricSource.Sink {
     }
 
     private void addFamily(String name, Collector.Type type, List<Sample> samples) {
-        accepted |= publish.test(new MetricFamilySamples(name, type, "Dropwizard metric " + name, samples));
+        family = new MetricFamilySamples(name, type, "Dropwizard metric " + name, samples);
     }
 }

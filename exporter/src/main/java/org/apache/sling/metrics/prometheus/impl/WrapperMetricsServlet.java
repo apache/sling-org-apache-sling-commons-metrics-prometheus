@@ -29,16 +29,19 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import javax.servlet.Servlet;
 import javax.servlet.ServletException;
@@ -90,13 +93,18 @@ public class WrapperMetricsServlet extends MetricsServlet {
 
     private static final long serialVersionUID = 1L;
     private static final String SERVICE_ID = "service.id";
+    private static final Pattern LOG_CONTROL_CHARACTERS = Pattern.compile("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]");
     
     private final MetricRegistry metrics = new MetricRegistry();
     private final ReentrantLock nativeRegistryLock = new ReentrantLock();
+    // Under nativeRegistryLock; the first candidate owns the aggregate entry until it is removed.
     private final Map<String, Map<CopyMetricRegistryListener, Metric>> nativeCandidates = new HashMap<>();
     @SuppressWarnings("squid:S2226")
     private Collector exports;
     private final Logger log = LoggerFactory.getLogger(getClass());
+    private final AtomicLong lastNativeCollision = new AtomicLong();
+    private final Map<Collector, ExtensionWarnings> extensionWarnings =
+            Collections.synchronizedMap(new WeakHashMap<>());
     
     private final ConcurrentMap<MetricRegistry, CopyMetricRegistryListener> childRegistries = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, String> nativePrefixes = new ConcurrentHashMap<>();
@@ -158,6 +166,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
         private static final long serialVersionUID = 1L;
 
         private ScrapeResponse(List<MetricFamilySamples> families) {
+            // Delegate format negotiation without collecting again after opening the response.
             super(new CollectorRegistry(false) {
                 @Override
                 public Enumeration<MetricFamilySamples> filteredMetricFamilySamples(Set<String> names) {
@@ -208,17 +217,46 @@ public class WrapperMetricsServlet extends MetricsServlet {
         return new ArrayList<>(scrape.families.values());
     }
 
-    private void collectExtensions(List<Collector> extensions, Consumer<MetricFamilySamples> accept) {
+    private void collectExtensions(List<Collector> extensions, Predicate<MetricFamilySamples> accept) {
         for (Collector collector : extensions) {
             List<MetricFamilySamples> extensionFamilies;
             try {
                 extensionFamilies = collector.collect();
             } catch (RuntimeException | LinkageError e) {
-                log.warn("Unable to collect Prometheus extension {}", collector.getClass().getName(), e);
+                ExtensionWarnings warnings = extensionWarnings.computeIfAbsent(collector, key -> new ExtensionWarnings());
+                if (shouldWarn(warnings.lastFailure)) {
+                    log.warn("Unable to collect Prometheus extension {}", collector.getClass().getName(), e);
+                } else {
+                    log.debug("Unable to collect Prometheus extension {}", collector.getClass().getName(), e);
+                }
                 continue;
             }
-            extensionFamilies.forEach(accept);
+            for (MetricFamilySamples family : extensionFamilies) {
+                if (!accept.test(family)) {
+                    ExtensionWarnings warnings = extensionWarnings.computeIfAbsent(collector, key -> new ExtensionWarnings());
+                    String name = LOG_CONTROL_CHARACTERS.matcher(family.name).replaceAll("");
+                    if (shouldWarn(warnings.lastCollision)) {
+                        log.warn("Dropped colliding Prometheus family {} from extension {}", name,
+                                collector.getClass().getName());
+                    } else {
+                        log.debug("Dropped colliding Prometheus family {} from extension {}", name,
+                                collector.getClass().getName());
+                    }
+                }
+            }
         }
+    }
+
+    private static boolean shouldWarn(AtomicLong lastWarning) {
+        long now = System.nanoTime();
+        long previous = lastWarning.get();
+        return (previous == 0 || now - previous >= TimeUnit.MINUTES.toNanos(1))
+                && lastWarning.compareAndSet(previous, now);
+    }
+
+    private static final class ExtensionWarnings {
+        private final AtomicLong lastFailure = new AtomicLong();
+        private final AtomicLong lastCollision = new AtomicLong();
     }
 
     private static boolean addFamily(MetricFamilySamples family, Map<String, MetricFamilySamples> families,
@@ -476,26 +514,34 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
 
         private void addMetric(String metricName, Metric m) {
+            String qualifiedName = getMetricName(metricName);
+            boolean duplicate;
             nativeRegistryLock.lock();
             try {
                 if (stopped) {
                     return;
                 }
-                String qualifiedName = getMetricName(metricName);
                 Map<CopyMetricRegistryListener, Metric> candidates =
                         nativeCandidates.computeIfAbsent(qualifiedName, key -> new LinkedHashMap<>());
                 if (candidates.containsKey(this)) {
                     return;
                 }
-                if (candidates.isEmpty()) {
+                duplicate = !candidates.isEmpty();
+                if (!duplicate) {
                     metrics.register(qualifiedName, m);
-                } else {
-                    log.debug("Metric {} already has a native registry owner", qualifiedName);
                 }
                 candidates.put(this, m);
                 contributed.add(qualifiedName);
             } finally {
                 nativeRegistryLock.unlock();
+            }
+            if (duplicate) {
+                String safeName = LOG_CONTROL_CHARACTERS.matcher(qualifiedName).replaceAll("");
+                if (shouldWarn(lastNativeCollision)) {
+                    log.warn("Metric {} already has a native registry owner (repeat collisions logged at debug)", safeName);
+                } else {
+                    log.debug("Metric {} already has a native registry owner", safeName);
+                }
             }
         }
 

@@ -33,6 +33,7 @@ import javax.servlet.http.HttpServletResponse;
 
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.MetricRegistry;
+import com.codahale.metrics.MetricRegistryListener;
 import io.prometheus.client.Collector;
 import io.prometheus.client.Collector.MetricFamilySamples;
 import io.prometheus.client.Collector.MetricFamilySamples.Sample;
@@ -153,13 +154,13 @@ public class WrapperMetricsServletTest {
         }
     }
 
-    /** A duplicate child must not remove the metric contributed by the first child. */
+    /** Removing a duplicate leaves the winner intact; removing the winner promotes the next candidate. */
     @Test
-    public void preservesWinningRegistryWhenDuplicateRegistryUnbinds() {
+    public void preservesOwnershipAndPromotesDuplicates() {
         MetricRegistry first = new MetricRegistry();
         MetricRegistry second = new MetricRegistry();
         first.counter("requests").inc(7);
-        second.counter("requests").inc(11);
+        second.counter("requests").inc(9);
         second.counter("other").inc(13);
         Map<String, Object> properties = Map.of("name", "duplicate");
         WrapperMetricsServlet servlet = new WrapperMetricsServlet();
@@ -170,28 +171,10 @@ public class WrapperMetricsServletTest {
             Assert.assertEquals(7, exposition.getSampleValue("duplicate_requests"), 0);
             Assert.assertEquals(13, exposition.getSampleValue("duplicate_other"), 0);
             second.remove("requests");
-            second.counter("requests").inc(17);
+            Assert.assertEquals(7, exposition.getSampleValue("duplicate_requests"), 0);
             servlet.unbindMetricRegistry(second, properties);
             Assert.assertEquals(7, exposition.getSampleValue("duplicate_requests"), 0);
             Assert.assertNull(exposition.getSampleValue("duplicate_other"));
-        } finally {
-            servlet.unbindMetricRegistry(second, properties);
-            servlet.unbindMetricRegistry(first, properties);
-            servlet.deactivate();
-        }
-    }
-
-    /** Removing the winner promotes a still-bound duplicate, including metrics added after bind. */
-    @Test
-    public void promotesDuplicateWhenWinningRegistryDropsItsMetric() {
-        MetricRegistry first = new MetricRegistry();
-        MetricRegistry second = new MetricRegistry();
-        first.counter("requests").inc(7);
-        Map<String, Object> properties = Map.of("name", "duplicate");
-        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
-        CollectorRegistry exposition = CollectorRegistry.defaultRegistry;
-        try {
-            servlet.bindMetricRegistry(first, properties);
             servlet.bindMetricRegistry(second, properties);
             second.counter("requests").inc(11);
             Assert.assertEquals(7, exposition.getSampleValue("duplicate_requests"), 0);
@@ -343,8 +326,42 @@ public class WrapperMetricsServletTest {
             fail.set(true);
             servlet.doGet(request, response);
             Assert.assertEquals(500, status.get());
+
+            fail.set(false);
+            status.set(0);
+            servlet.bindViewCollector((prefixes, accept) -> {
+                throw failure;
+            });
+            servlet.doGet(request, response);
+            Assert.assertEquals(500, status.get());
         } finally {
             CollectorRegistry.defaultRegistry.unregister(collector);
+            servlet.deactivate();
+        }
+    }
+
+    /** A listener that fails after replaying metrics must not leave native claims or a view prefix. */
+    @Test
+    public void rollsBackPartiallyBoundRegistry() {
+        IllegalStateException failure = new IllegalStateException("test registry bind failure");
+        MetricRegistry registry = new MetricRegistry() {
+            @Override
+            public void addListener(MetricRegistryListener listener) {
+                super.addListener(listener);
+                throw failure;
+            }
+        };
+        registry.counter("ready").inc();
+        Map<String, Object> properties = Map.of("name", "failed", "service.id", 23L);
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        try {
+            Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class,
+                    () -> servlet.bindMetricRegistry(registry, properties)));
+            registry.counter("late").inc();
+            Assert.assertNull(CollectorRegistry.defaultRegistry.getSampleValue("failed_ready"));
+            Assert.assertNull(CollectorRegistry.defaultRegistry.getSampleValue("failed_late"));
+            servlet.collectView(List.of(), (prefixes, accept) -> Assert.assertFalse(prefixes.containsKey(23L)));
+        } finally {
             servlet.deactivate();
         }
     }

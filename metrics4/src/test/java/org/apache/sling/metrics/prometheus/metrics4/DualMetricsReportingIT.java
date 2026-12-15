@@ -26,8 +26,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import com.codahale.metrics.MetricRegistry;
 import io.prometheus.client.Collector;
@@ -169,11 +171,8 @@ public class DualMetricsReportingIT {
 
                 Object legacyRegistry = type3.getConstructor().newInstance();
                 AtomicInteger legacyGaugeReads = new AtomicInteger();
-                Class<?> gauge3 = metrics3.loadClass("com.codahale.metrics.Gauge");
-                Object legacyGauge = Proxy.newProxyInstance(gauge3.getClassLoader(), new Class<?>[] {gauge3},
-                        (proxy, method, args) -> legacyGaugeReads.incrementAndGet());
-                type3.getMethod("register", String.class, metrics3.loadClass("com.codahale.metrics.Metric"))
-                        .invoke(legacyRegistry, "ready", legacyGauge);
+                registerGauge(legacyRegistry, "ready", legacyGaugeReads::incrementAndGet);
+                registerGauge(legacyRegistry, "fallback_ready", () -> 23);
                 for (var entry : Map.of("operations", 7L, "legacy_only", 23L, "document_find_count", 31L).entrySet()) {
                     Object counter = type3.getMethod("counter", String.class).invoke(legacyRegistry, entry.getKey());
                     counter.getClass().getMethod("inc", long.class).invoke(counter, entry.getValue());
@@ -186,6 +185,28 @@ public class DualMetricsReportingIT {
                 Assert.assertEquals(0, legacyGaugeReads.get());
                 Assert.assertEquals(31.0, withLegacyOak.get("oak_document_find_count"), 0);
                 Assert.assertFalse(withLegacyOak.containsKey("oak_document_find{quantile=\"0.5\"}"));
+
+                AtomicBoolean failPreferredGauge = new AtomicBoolean(true);
+                Object preferredRegistry = context.getService(oakRegistry);
+                try {
+                    registerGauge(preferredRegistry, "fallback_ready", () -> {
+                        if (failPreferredGauge.get()) {
+                            throw new IllegalStateException("Preferred gauge unavailable");
+                        }
+                        return 42;
+                    });
+                    Map<String, Double> withFailedGauge = samples(scrape(prometheus));
+                    Assert.assertEquals(Double.valueOf(23), withFailedGauge.get("oak_fallback_ready"));
+                    Assert.assertEquals(Double.valueOf(84), withFailedGauge.get("oak_operations"));
+
+                    failPreferredGauge.set(false);
+                    Map<String, Double> withRecoveredGauge = samples(scrape(prometheus));
+                    Assert.assertEquals(Double.valueOf(42), withRecoveredGauge.get("oak_fallback_ready"));
+                    Assert.assertEquals(Double.valueOf(84), withRecoveredGauge.get("oak_operations"));
+                } finally {
+                    context.ungetService(oakRegistry);
+                }
+
                 Object fallback = type4.getConstructor().newInstance();
                 Object fallbackCounter = type4.getMethod("counter", String.class).invoke(fallback, "document_find");
                 fallbackCounter.getClass().getMethod("inc", long.class).invoke(fallbackCounter, 19L);
@@ -307,11 +328,16 @@ public class DualMetricsReportingIT {
         meter.getClass().getMethod("mark", long.class).invoke(meter, 3L);
         Object histogram = type.getMethod("histogram", String.class).invoke(registry, "size");
         histogram.getClass().getMethod("update", long.class).invoke(histogram, 9L);
+        registerGauge(registry, "ready", () -> true);
+    }
+
+    private static void registerGauge(Object registry, String name, Supplier<?> value) throws Exception {
+        Class<?> type = registry.getClass();
         ClassLoader loader = type.getClassLoader();
         Class<?> gauge = loader.loadClass("com.codahale.metrics.Gauge");
-        Object ready = Proxy.newProxyInstance(loader, new Class<?>[] {gauge}, (proxy, method, args) -> true);
+        Object proxy = Proxy.newProxyInstance(loader, new Class<?>[] {gauge}, (instance, method, args) -> value.get());
         type.getMethod("register", String.class, loader.loadClass("com.codahale.metrics.Metric"))
-                .invoke(registry, "ready", ready);
+                .invoke(registry, name, proxy);
     }
 
     private static Bundle install(BundleContext context, String location) throws Exception {

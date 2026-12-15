@@ -24,6 +24,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -32,6 +34,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import com.codahale.metrics.Counter;
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.MetricRegistryListener;
@@ -188,6 +191,55 @@ public class WrapperMetricsServletTest {
             servlet.unbindMetricRegistry(second, properties);
             servlet.unbindMetricRegistry(first, properties);
             servlet.deactivate();
+        }
+    }
+
+    /** A delayed removal notification must not erase a replacement registered under the same name. */
+    @Test
+    public void retainsReplacementAfterDelayedRemovalNotification() throws Exception {
+        MetricRegistry registry = new MetricRegistry();
+        registry.counter("requests").inc(7);
+        registry.counter("unrelated").inc(13);
+        CountDownLatch removed = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        registry.addListener(new MetricRegistryListener.Base() {
+            @Override
+            public void onCounterRemoved(String name) {
+                if ("requests".equals(name)) {
+                    removed.countDown();
+                    try {
+                        Assert.assertTrue("Timed out waiting to deliver removal", resume.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("Interrupted waiting to deliver removal", e);
+                    }
+                }
+            }
+        });
+        Map<String, Object> properties = Map.of("name", "replacement");
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        FutureTask<Boolean> removal = new FutureTask<>(() -> registry.remove("requests"));
+        Thread remover = new Thread(removal, "metric-removal");
+        try {
+            servlet.bindMetricRegistry(registry, properties);
+            remover.start();
+            Assert.assertTrue("Original counter was not removed", removed.await(5, TimeUnit.SECONDS));
+            Counter replacement = new Counter();
+            replacement.inc(11);
+            registry.register("requests", replacement);
+            resume.countDown();
+            Assert.assertTrue(removal.get(5, TimeUnit.SECONDS));
+            Assert.assertEquals(Double.valueOf(11), CollectorRegistry.defaultRegistry.getSampleValue("replacement_requests"));
+            Assert.assertEquals(Double.valueOf(13), CollectorRegistry.defaultRegistry.getSampleValue("replacement_unrelated"));
+        } finally {
+            resume.countDown();
+            try {
+                remover.join(TimeUnit.SECONDS.toMillis(10));
+                Assert.assertFalse("Removal thread did not finish", remover.isAlive());
+            } finally {
+                servlet.unbindMetricRegistry(registry, properties);
+                servlet.deactivate();
+            }
         }
     }
 

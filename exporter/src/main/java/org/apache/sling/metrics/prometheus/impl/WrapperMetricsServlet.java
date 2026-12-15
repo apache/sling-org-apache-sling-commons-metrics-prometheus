@@ -498,57 +498,57 @@ public class WrapperMetricsServlet extends MetricsServlet {
 
         @Override
         public void onGaugeAdded(String name, Gauge<?> gauge) {
-            addMetric(name, gauge);
+            reconcileMetric(name);
             
         }
 
         @Override
         public void onGaugeRemoved(String name) {
-            removeMetric(name);
+            reconcileMetric(name);
             
         }
 
         @Override
         public void onCounterAdded(String name, Counter counter) {
-            addMetric(name, counter);
+            reconcileMetric(name);
         }
 
         @Override
         public void onCounterRemoved(String name) {
-            removeMetric(name);
+            reconcileMetric(name);
         }
 
         @Override
         public void onHistogramAdded(String name, Histogram histogram) {
-            addMetric(name, histogram);
+            reconcileMetric(name);
         }
 
         @Override
         public void onHistogramRemoved(String name) {
-            removeMetric(name);
+            reconcileMetric(name);
         }
 
         @Override
         public void onMeterAdded(String name, Meter meter) {
-            addMetric(name, meter);
+            reconcileMetric(name);
         }
 
         @Override
         public void onMeterRemoved(String name) {
-            removeMetric(name);
+            reconcileMetric(name);
         }
 
         @Override
         public void onTimerAdded(String name, Timer timer) {
-            addMetric(name, timer);
+            reconcileMetric(name);
         }
 
         @Override
         public void onTimerRemoved(String name) {
-            removeMetric(name);
+            reconcileMetric(name);
         }
 
-        private void addMetric(String metricName, Metric m) {
+        private void reconcileMetric(String metricName) {
             String qualifiedName = getMetricName(metricName);
             boolean duplicate;
             nativeRegistryLock.lock();
@@ -556,16 +556,29 @@ public class WrapperMetricsServlet extends MetricsServlet {
                 if (stopped) {
                     return;
                 }
-                Map<CopyMetricRegistryListener, Metric> candidates =
-                        nativeCandidates.computeIfAbsent(qualifiedName, key -> new LinkedHashMap<>());
-                if (candidates.containsKey(this)) {
+                // Child map updates precede notifications, which may arrive out of order.
+                Metric current = child.getMetrics().get(metricName);
+                if (!(current instanceof Gauge<?> || current instanceof Counter || current instanceof Histogram
+                        || current instanceof Meter || current instanceof Timer)) {
+                    if (contributed.remove(qualifiedName)) {
+                        removeCandidate(qualifiedName);
+                    }
                     return;
                 }
-                duplicate = !candidates.isEmpty();
-                if (!duplicate) {
-                    metrics.register(qualifiedName, m);
+                Map<CopyMetricRegistryListener, Metric> candidates =
+                        nativeCandidates.computeIfAbsent(qualifiedName, key -> new LinkedHashMap<>());
+                Metric previous = candidates.get(this);
+                if (previous == current) {
+                    return;
                 }
-                candidates.put(this, m);
+                if (candidates.isEmpty()) {
+                    metrics.register(qualifiedName, current);
+                } else if (candidates.keySet().iterator().next() == this) {
+                    metrics.remove(qualifiedName);
+                    metrics.register(qualifiedName, current);
+                }
+                duplicate = previous == null && !candidates.isEmpty();
+                candidates.put(this, current);
                 contributed.add(qualifiedName);
             } finally {
                 nativeRegistryLock.unlock();
@@ -577,18 +590,6 @@ public class WrapperMetricsServlet extends MetricsServlet {
                 } else {
                     log.debug("Metric {} already has a native registry owner", safeName);
                 }
-            }
-        }
-
-        private void removeMetric(String metricName) {
-            nativeRegistryLock.lock();
-            try {
-                String qualifiedName = getMetricName(metricName);
-                if (contributed.remove(qualifiedName)) {
-                    removeCandidate(qualifiedName);
-                }
-            } finally {
-                nativeRegistryLock.unlock();
             }
         }
 

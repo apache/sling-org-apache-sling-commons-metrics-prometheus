@@ -156,6 +156,8 @@ public class DualMetricsReportingIT {
                 Assert.assertEquals(9.0, quantile(mixed, "oak_size"), 0);
                 Assert.assertEquals(0.25, quantile(mixed, "oak_document_find"), 0.000001);
                 Assert.assertEquals(2.0, mixed.get("oak_document_find_count"), 0);
+                Assert.assertEquals(registryExposition(initialExposition, "sling_", "producer_"),
+                        registryExposition(exposition, "oak_", "producer_"));
 
                 String html = render(console);
                 String text = print(inventory, Format.TEXT);
@@ -329,6 +331,17 @@ public class DualMetricsReportingIT {
     private static long inventoryCount(InventoryPrinter inventory, String name) throws Exception {
         Map<?, ?> counters = (Map<?, ?>) new JSONParser(print(inventory, Format.JSON)).getParsed().get("counters");
         return ((Number) ((Map<?, ?>) counters.get(name)).get("count")).longValue();
+    }
+
+    private static List<String> registryExposition(String body, String prefix, String normalizedPrefix) {
+        return body.lines()
+                .filter(line -> line.startsWith(prefix) || line.startsWith("# HELP " + prefix)
+                        || line.startsWith("# TYPE " + prefix))
+                .filter(line -> !line.startsWith(prefix + "operations "))
+                .filter(line -> !line.startsWith("# HELP " + prefix + "ready "))
+                .map(line -> line.replace(prefix, normalizedPrefix))
+                .sorted()
+                .toList();
     }
 
     private static List<String> existingTypes(String body) {

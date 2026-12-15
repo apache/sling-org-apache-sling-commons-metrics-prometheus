@@ -33,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
@@ -91,6 +92,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
     private static final String SERVICE_ID = "service.id";
     
     private final MetricRegistry metrics = new MetricRegistry();
+    private final ReentrantLock nativeRegistryLock = new ReentrantLock();
     @SuppressWarnings("squid:S2226")
     private Collector exports;
     private final Logger log = LoggerFactory.getLogger(getClass());
@@ -323,7 +325,8 @@ public class WrapperMetricsServlet extends MetricsServlet {
         
         String name = registryName(metricRegistry, properties);
         
-        CopyMetricRegistryListener listener = new CopyMetricRegistryListener(this.metrics, metricRegistry, name);
+        CopyMetricRegistryListener listener =
+                new CopyMetricRegistryListener(this.metrics, metricRegistry, name, nativeRegistryLock);
         Object serviceId = properties.get(SERVICE_ID);
         if (serviceId instanceof Long) {
             nativePrefixes.put((Long) serviceId, name);
@@ -393,13 +396,16 @@ public class WrapperMetricsServlet extends MetricsServlet {
         private final MetricRegistry parent;
         private final MetricRegistry child;
         private final String name;
+        private final ReentrantLock registryLock;
         private final Map<String, Metric> owned = new HashMap<>();
         private boolean stopped;
 
-        public CopyMetricRegistryListener(MetricRegistry parent, MetricRegistry child, String name) {
+        private CopyMetricRegistryListener(
+                MetricRegistry parent, MetricRegistry child, String name, ReentrantLock registryLock) {
             this.parent = parent;
             this.child = child;
             this.name = name;
+            this.registryLock = registryLock;
         }
         
         public void start() {
@@ -413,10 +419,13 @@ public class WrapperMetricsServlet extends MetricsServlet {
         
         public void stop() {
             child.removeListener(this);
-            synchronized (parent) {
+            registryLock.lock();
+            try {
                 stopped = true;
                 owned.forEach(this::removeOwned);
                 owned.clear();
+            } finally {
+                registryLock.unlock();
             }
         }
 
@@ -473,7 +482,8 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
 
         private void addMetric(String metricName, Metric m) {
-            synchronized (parent) {
+            registryLock.lock();
+            try {
                 if (stopped) {
                     return;
                 }
@@ -484,15 +494,20 @@ public class WrapperMetricsServlet extends MetricsServlet {
                 }
                 parent.register(qualifiedName, m);
                 owned.put(metricName, m);
+            } finally {
+                registryLock.unlock();
             }
         }
 
         private void removeMetric(String metricName) {
-            synchronized (parent) {
+            registryLock.lock();
+            try {
                 Metric metric = owned.remove(metricName);
                 if (metric != null) {
                     removeOwned(metricName, metric);
                 }
+            } finally {
+                registryLock.unlock();
             }
         }
 

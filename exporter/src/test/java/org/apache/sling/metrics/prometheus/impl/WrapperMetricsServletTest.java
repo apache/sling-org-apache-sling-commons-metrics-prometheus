@@ -281,7 +281,7 @@ public class WrapperMetricsServletTest {
 
     /** A collection failure must return an error without starting the metrics response. */
     @Test
-    public void failsBeforeOpeningTheScrapeResponse() throws Exception {
+    public void failsBeforeOpeningTheScrapeResponse() {
         IllegalStateException failure = new IllegalStateException("test collection failure");
         AtomicBoolean fail = new AtomicBoolean();
         Collector collector = new Collector() {

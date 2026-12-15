@@ -15,6 +15,7 @@
  */
 package org.apache.sling.metrics.prometheus.impl;
 
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Proxy;
@@ -217,17 +218,25 @@ public class WrapperMetricsServletTest {
         }
     }
 
-    /** Existing extensions still override a native family reported through the shared view. */
+    /** Extensions can override a native family, but cannot take a quantile by using a different family name. */
     @Test
     public void preservesExtensionPrecedenceWithView() {
         MetricFamilySamples extension = new MetricFamilySamples("oak_operations", Type.GAUGE, "extension",
                 List.of(sample("oak_operations", 11)));
         MetricFamilySamples nativeFamily = new MetricFamilySamples("oak_operations", Type.GAUGE, "native",
                 List.of(sample("oak_operations", 3)));
+        Sample quantile = new Sample("oak_latency", List.of("quantile"), List.of("0.5"), 4);
+        MetricFamilySamples summary = new MetricFamilySamples("oak_latency", Type.SUMMARY, "native",
+                List.of(quantile, sample("oak_latency_count", 1), sample("oak_latency_sum", 4)));
+        MetricFamilySamples alias = new MetricFamilySamples("latency_alias", Type.GAUGE, "extension",
+                List.of(new Sample("oak_latency", List.of("quantile"), List.of("0.5"), 99)));
         WrapperMetricsServlet servlet = new WrapperMetricsServlet();
         try {
-            Assert.assertEquals(List.of(extension), servlet.collectView(List.of(fixed(List.of(extension))),
-                    (names, offer) -> Assert.assertTrue(offer.test("oak_operations", () -> nativeFamily))));
+            Assert.assertEquals(List.of(extension, summary),
+                    servlet.collectView(List.of(fixed(List.of(extension, alias))), (names, offer) -> {
+                        Assert.assertTrue(offer.test("oak_operations", () -> nativeFamily));
+                        Assert.assertTrue(offer.test("oak_latency", () -> summary));
+                    }));
         } finally {
             servlet.deactivate();
         }
@@ -321,8 +330,10 @@ public class WrapperMetricsServletTest {
                     throw new AssertionError("Unexpected response call: " + method.getName());
                 });
         WrapperMetricsServlet servlet = new WrapperMetricsServlet();
-        CollectorRegistry.defaultRegistry.register(collector);
+        boolean registered = false;
         try {
+            CollectorRegistry.defaultRegistry.register(collector);
+            registered = true;
             fail.set(true);
             servlet.doGet(request, response);
             Assert.assertEquals(500, status.get());
@@ -335,7 +346,46 @@ public class WrapperMetricsServletTest {
             servlet.doGet(request, response);
             Assert.assertEquals(500, status.get());
         } finally {
-            CollectorRegistry.defaultRegistry.unregister(collector);
+            try {
+                if (registered) {
+                    CollectorRegistry.defaultRegistry.unregister(collector);
+                }
+            } finally {
+                servlet.deactivate();
+            }
+        }
+
+    }
+
+    /** A write failure cannot send a second status once the response has been committed. */
+    @Test
+    public void doesNotSendErrorAfterCommittedWriteFailure() {
+        HttpServletRequest request = (HttpServletRequest) Proxy.newProxyInstance(
+                HttpServletRequest.class.getClassLoader(), new Class<?>[] {HttpServletRequest.class},
+                (proxy, method, args) -> null);
+        AtomicBoolean attemptedWrite = new AtomicBoolean();
+        HttpServletResponse response = (HttpServletResponse) Proxy.newProxyInstance(
+                HttpServletResponse.class.getClassLoader(), new Class<?>[] {HttpServletResponse.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "setContentType":
+                        case "setStatus":
+                        case "setHeader":
+                            return null;
+                        case "getWriter":
+                            attemptedWrite.set(true);
+                            throw new IOException("test write failure");
+                        case "isCommitted":
+                            return true;
+                        default:
+                            throw new AssertionError("Unexpected response call: " + method.getName());
+                    }
+                });
+        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
+        try {
+            servlet.doGet(request, response);
+            Assert.assertTrue(attemptedWrite.get());
+        } finally {
             servlet.deactivate();
         }
     }

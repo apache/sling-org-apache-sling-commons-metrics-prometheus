@@ -66,6 +66,10 @@ with or without the companion. Individual readings that cannot be rendered can
 still fall back to another source. A conflicting sample from another native family
 can also prevent a Metrics 4 family from being emitted.
 Use one shared simpleclient package provider for both Prometheus bundles.
+The exporter and Sling Commons Metrics must also wire to the same Metrics 3
+bundle. If the exporter is still wired to Metrics 3.1, upgrade to a Metrics 3
+version supported by Commons Metrics and refresh the exporter wiring before
+enabling the companion. Otherwise, the shared view cannot see those registries.
 
 The companion also exposes Metrics 4 registries to the Sling Web Console. The
 Web Console path requires Jakarta Servlet and the Felix Inventory API, separate

@@ -19,6 +19,7 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 
+import io.prometheus.client.Collector;
 import com.codahale.metrics.Counter;
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Histogram;
@@ -44,10 +45,11 @@ record RegistrySource(MetricRegistry registry) implements MetricSource {
             try {
                 emit(sink, name, metric);
             } catch (RuntimeException | LinkageError e) {
+                String safeName = Collector.sanitizeMetricName(name);
                 if (COLLECTION_WARNINGS.tryAcquire(System.nanoTime())) {
-                    LOG.warn("Unable to collect metric {} (repeat failures logged at debug)", name, e);
+                    LOG.warn("Unable to collect metric {} (repeat failures logged at debug)", safeName, e);
                 } else {
-                    LOG.debug("Unable to collect metric {}", name, e);
+                    LOG.debug("Unable to collect metric {}", safeName, e);
                 }
             }
         });

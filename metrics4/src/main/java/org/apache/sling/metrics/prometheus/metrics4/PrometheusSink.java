@@ -59,10 +59,11 @@ final class PrometheusSink implements MetricSource.Sink {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
+            String safeName = Collector.sanitizeMetricName(prefix + name);
             if (GAUGE_WARNINGS.tryAcquire(System.nanoTime())) {
-                LOG.warn("Unable to read gauge {} (repeat failures logged at debug)", prefix + name, e);
+                LOG.warn("Unable to read gauge {} (repeat failures logged at debug)", safeName, e);
             } else {
-                LOG.debug("Unable to read gauge {}", prefix + name, e);
+                LOG.debug("Unable to read gauge {}", safeName, e);
             }
             return;
         }

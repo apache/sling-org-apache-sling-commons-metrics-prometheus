@@ -136,18 +136,31 @@ public class WrapperMetricsServlet extends MetricsServlet {
     protected void doGet(HttpServletRequest request, HttpServletResponse response) {
         String[] names = request.getParameterValues("name[]");
         Set<String> filter = names == null ? Collections.emptySet() : new HashSet<>(Arrays.asList(names));
+        List<MetricFamilySamples> families;
         try {
-            List<MetricFamilySamples> families =
-                    Collections.list(CollectorRegistry.defaultRegistry.filteredMetricFamilySamples(filter));
+            families = Collections.list(CollectorRegistry.defaultRegistry.filteredMetricFamilySamples(filter));
+        } catch (RuntimeException | LinkageError e) {
+            log.warn("Unable to collect Prometheus metrics", e);
+            sendScrapeError(response);
+            return;
+        }
+        try {
             new ScrapeResponse(families).write(request, response);
-        } catch (RuntimeException | LinkageError | ServletException | IOException e) {
-            log.warn("Unable to serve Prometheus metrics", e);
-            if (!response.isCommitted()) {
-                try {
-                    response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
-                } catch (IOException writeFailure) {
-                    log.debug("Unable to write the Prometheus error response", writeFailure);
-                }
+        } catch (IOException e) {
+            log.debug("Unable to write the Prometheus metrics response", e);
+            sendScrapeError(response);
+        } catch (RuntimeException | LinkageError | ServletException e) {
+            log.warn("Unable to render Prometheus metrics", e);
+            sendScrapeError(response);
+        }
+    }
+
+    private void sendScrapeError(HttpServletResponse response) {
+        if (!response.isCommitted()) {
+            try {
+                response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            } catch (IOException e) {
+                log.debug("Unable to write the Prometheus error response", e);
             }
         }
     }
@@ -190,18 +203,11 @@ public class WrapperMetricsServlet extends MetricsServlet {
         if (extensions.isEmpty()) {
             return nativeFamilies;
         }
-        Map<SeriesKey, Set<String>> nativeOwners = new HashMap<>();
-        for (MetricFamilySamples family : nativeFamilies) {
-            for (Sample sample : family.samples) {
-                nativeOwners.computeIfAbsent(new SeriesKey(sample), key -> new HashSet<>()).add(family.name);
-            }
-        }
+        Map<SeriesKey, Set<String>> nativeOwners = indexOwners(nativeFamilies);
         Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
         Set<SeriesKey> extensionSeries = new HashSet<>();
-        collectExtensions(extensions, family -> addFamily(family, families, extensionSeries, sample -> {
-            Set<String> owners = nativeOwners.get(new SeriesKey(sample));
-            return owners != null && (owners.size() != 1 || !owners.contains(family.name));
-        }));
+        collectExtensions(extensions, family -> addFamily(family, families, extensionSeries,
+                sample -> ownedByOtherFamily(nativeOwners, family, sample)));
         nativeFamilies.forEach(family -> families.putIfAbsent(family.name, family));
         return new ArrayList<>(families.values());
     }
@@ -211,10 +217,30 @@ public class WrapperMetricsServlet extends MetricsServlet {
         SharedScrape scrape = new SharedScrape();
         // A failure of the view itself must fail the scrape, not return a partial success.
         shared.accept(Map.copyOf(nativePrefixes), scrape::offer);
-        collectExtensions(extensions, scrape::addProjection);
+        if (!extensions.isEmpty()) {
+            Map<SeriesKey, Set<String>> nativeOwners = indexOwners(scrape.nativeFamilies.values());
+            collectExtensions(extensions, family -> scrape.addProjection(family,
+                    sample -> ownedByOtherFamily(nativeOwners, family, sample)));
+        }
         scrape.nativeFamilies.values().forEach(family ->
                 addFamily(family, scrape.families, scrape.emitted, sample -> false));
         return new ArrayList<>(scrape.families.values());
+    }
+
+    private static Map<SeriesKey, Set<String>> indexOwners(Iterable<MetricFamilySamples> families) {
+        Map<SeriesKey, Set<String>> owners = new HashMap<>();
+        for (MetricFamilySamples family : families) {
+            for (Sample sample : family.samples) {
+                owners.computeIfAbsent(new SeriesKey(sample), key -> new HashSet<>()).add(family.name);
+            }
+        }
+        return owners;
+    }
+
+    private static boolean ownedByOtherFamily(
+            Map<SeriesKey, Set<String>> ownersBySeries, MetricFamilySamples family, Sample sample) {
+        Set<String> owners = ownersBySeries.get(new SeriesKey(sample));
+        return owners != null && (owners.size() != 1 || !owners.contains(family.name));
     }
 
     private void collectExtensions(List<Collector> extensions, Predicate<MetricFamilySamples> accept) {
@@ -241,7 +267,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
 
     private void logExtensionCollision(Collector collector, String familyName) {
         ExtensionWarnings warnings = extensionWarnings.computeIfAbsent(collector, key -> new ExtensionWarnings());
-        String name = LOG_CONTROL_CHARACTERS.matcher(familyName).replaceAll("");
+        String name = safeLogName(familyName);
         if (shouldWarn(warnings.lastCollision)) {
             log.warn("Dropped colliding Prometheus family {} from extension {}", name, collector.getClass().getName());
         } else {
@@ -254,6 +280,10 @@ public class WrapperMetricsServlet extends MetricsServlet {
         long previous = lastWarning.get();
         return (previous == 0 || now - previous >= TimeUnit.MINUTES.toNanos(1))
                 && lastWarning.compareAndSet(previous, now);
+    }
+
+    private static String safeLogName(String name) {
+        return LOG_CONTROL_CHARACTERS.matcher(name).replaceAll("");
     }
 
     private static final class ExtensionWarnings {
@@ -300,7 +330,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
         private boolean offer(String nativeName, Supplier<MetricFamilySamples> render) {
             if (nativeName == null) {
                 MetricFamilySamples family = render.get();
-                return family != null && addProjection(family);
+                return family != null && addProjection(family, sample -> false);
             }
             return nativeReadings.computeIfAbsent(nativeName, name -> Optional.ofNullable(render.get()))
                     .map(this::rememberNative).orElse(false);
@@ -311,8 +341,11 @@ public class WrapperMetricsServlet extends MetricsServlet {
             return true;
         }
 
-        private boolean addProjection(MetricFamilySamples family) {
+        private boolean addProjection(MetricFamilySamples family, Predicate<Sample> reserved) {
             return addFamily(family, families, emitted, sample -> {
+                if (reserved.test(sample)) {
+                    return true;
+                }
                 NativeClaim claim = nativeClaims.get(sample.name);
                 if (!sample.labelNames.isEmpty() || claim == null || claim.matchesFamily(family)
                         || families.containsKey(claim.family)) {
@@ -330,7 +363,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
             try {
                 return new DropwizardExports(snapshot).collect().stream().findFirst();
             } catch (RuntimeException | LinkageError e) {
-                log.warn("Unable to render conflicting native metric {}", claim.name, e);
+                log.warn("Unable to render conflicting native metric {}", safeLogName(claim.name), e);
                 return Optional.empty();
             }
         }
@@ -380,7 +413,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
             }
             throw failure;
         }
-        log.info("Bound Metrics Registry {} ", name);
+        log.info("Bound Metrics Registry {} ", safeLogName(name));
     }
 
     void unbindMetricRegistry(MetricRegistry metricRegistry, Map<String, Object> properties) {
@@ -392,7 +425,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
         if (serviceId instanceof Long) {
             nativePrefixes.remove(serviceId);
         }
-        log.info("Unbound Metrics Registry {} ", name);
+        log.info("Unbound Metrics Registry {} ", safeLogName(name));
     }
 
     private String registryName(MetricRegistry metricRegistry, Map<String, Object> properties) {
@@ -538,7 +571,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
                 nativeRegistryLock.unlock();
             }
             if (duplicate) {
-                String safeName = LOG_CONTROL_CHARACTERS.matcher(qualifiedName).replaceAll("");
+                String safeName = safeLogName(qualifiedName);
                 if (shouldWarn(lastNativeCollision)) {
                     log.warn("Metric {} already has a native registry owner (repeat collisions logged at debug)", safeName);
                 } else {

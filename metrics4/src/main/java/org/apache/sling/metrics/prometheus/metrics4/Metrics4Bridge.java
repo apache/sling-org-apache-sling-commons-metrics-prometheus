@@ -24,8 +24,11 @@ import com.codahale.metrics.MetricRegistry;
 import io.prometheus.client.Collector.MetricFamilySamples;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
 import org.apache.sling.commons.metrics.reporting.MetricsView;
+import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
+import org.osgi.framework.FrameworkUtil;
+import org.osgi.framework.InvalidSyntaxException;
 import org.osgi.framework.ServiceReference;
 import org.osgi.framework.ServiceRegistration;
 import org.osgi.service.component.annotations.Activate;
@@ -42,6 +45,8 @@ import org.slf4j.LoggerFactory;
 public final class Metrics4Bridge
         implements BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>> {
     private static final Logger LOG = LoggerFactory.getLogger(Metrics4Bridge.class);
+    private final WarningLimiter wiringChecks = new WarningLimiter();
+    private final BundleContext context;
     private final ServiceTracker<MetricRegistry, ServiceRegistration<MetricSource>> tracker;
     private final MetricsView view;
 
@@ -55,6 +60,7 @@ public final class Metrics4Bridge
         if (context == null || view == null) {
             throw new IllegalArgumentException("Bundle context and metrics view are required for Metrics 4 reporting");
         }
+        this.context = context;
         this.view = view;
         tracker = new ServiceTracker<>(context, MetricRegistry.class, new RegistryServices(context));
         try {
@@ -100,6 +106,34 @@ public final class Metrics4Bridge
                 return publish.test(nativeName, () -> render(prefix, reading));
             }
         });
+        if (!nativePrefixes.isEmpty() && wiringChecks.tryAcquire(System.nanoTime())) {
+            warnIfNativeClassSpacesDiffer(nativePrefixes);
+        }
+    }
+
+    private void warnIfNativeClassSpacesDiffer(Map<Long, String> nativePrefixes) {
+        Bundle provider = FrameworkUtil.getBundle(view.getClass());
+        if (provider == null) {
+            return;
+        }
+        String registryType = MetricRegistry.class.getName();
+        ServiceReference<?>[] registries;
+        try {
+            registries = context.getAllServiceReferences(registryType, null);
+        } catch (InvalidSyntaxException | IllegalStateException | SecurityException e) {
+            LOG.debug("Unable to check Prometheus Metrics 3 registry wiring", e);
+            return;
+        }
+        if (registries != null) {
+            for (ServiceReference<?> registry : registries) {
+                Object id = registry.getProperty(Constants.SERVICE_ID);
+                if (nativePrefixes.containsKey(id) && !registry.isAssignableTo(provider, registryType)) {
+                    LOG.warn("Prometheus Metrics 3 registry service {} is not visible to the Sling metrics view; "
+                            + "wire the exporter and Sling Commons Metrics to the same Metrics 3 bundle", id);
+                    return;
+                }
+            }
+        }
     }
 
     private static MetricFamilySamples render(String prefix, MetricSource reading) {

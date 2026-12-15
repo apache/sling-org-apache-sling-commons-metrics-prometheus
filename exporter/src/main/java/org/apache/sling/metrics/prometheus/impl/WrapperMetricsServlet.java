@@ -29,10 +29,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -51,7 +49,6 @@ import javax.servlet.http.HttpServletResponse;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Deactivate;
-import org.osgi.service.component.annotations.FieldOption;
 import org.osgi.service.component.annotations.Reference;
 import org.osgi.service.component.annotations.ReferenceCardinality;
 import org.osgi.service.component.annotations.ReferencePolicy;
@@ -103,18 +100,9 @@ public class WrapperMetricsServlet extends MetricsServlet {
     private Collector exports;
     private final Logger log = LoggerFactory.getLogger(getClass());
     private final AtomicLong lastNativeCollision = new AtomicLong();
-    private final Map<Collector, ExtensionWarnings> extensionWarnings =
-            Collections.synchronizedMap(new WeakHashMap<>());
     
     private final ConcurrentMap<MetricRegistry, CopyMetricRegistryListener> childRegistries = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, String> nativePrefixes = new ConcurrentHashMap<>();
-
-    @Reference(
-            target = "(sling.metrics.prometheus.extension=true)",
-            cardinality = ReferenceCardinality.MULTIPLE,
-            fieldOption = FieldOption.UPDATE,
-            policy = ReferencePolicy.DYNAMIC)
-    private final List<Collector> additionalCollectors = new CopyOnWriteArrayList<>();
 
     private final AtomicReference<BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>>>
             viewCollector = new AtomicReference<>();
@@ -125,7 +113,8 @@ public class WrapperMetricsServlet extends MetricsServlet {
         this.exports = new Collector() {
             @Override
             public List<MetricFamilySamples> collect() {
-                return collectFamilies(nativeExports, List.copyOf(additionalCollectors));
+                var shared = viewCollector.get();
+                return shared == null ? nativeExports.collect() : collectView(shared);
             }
         };
         CollectorRegistry.defaultRegistry.register(this.exports);
@@ -194,85 +183,14 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
     }
 
-    List<MetricFamilySamples> collectFamilies(Collector nativeExports, List<Collector> extensions) {
-        var shared = viewCollector.get();
-        if (shared != null) {
-            return collectView(extensions, shared);
-        }
-        List<MetricFamilySamples> nativeFamilies = nativeExports.collect();
-        if (extensions.isEmpty()) {
-            return nativeFamilies;
-        }
-        Map<SeriesKey, Set<String>> nativeOwners = indexOwners(nativeFamilies);
-        Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
-        Set<SeriesKey> extensionSeries = new HashSet<>();
-        collectExtensions(extensions, family -> addFamily(family, families, extensionSeries,
-                sample -> ownedByOtherFamily(nativeOwners, family, sample)));
-        nativeFamilies.forEach(family -> families.putIfAbsent(family.name, family));
-        return new ArrayList<>(families.values());
-    }
-
-    List<MetricFamilySamples> collectView(List<Collector> extensions,
+    List<MetricFamilySamples> collectView(
             BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>> shared) {
         SharedScrape scrape = new SharedScrape();
         // A failure of the view itself must fail the scrape, not return a partial success.
         shared.accept(Map.copyOf(nativePrefixes), scrape::offer);
-        if (!extensions.isEmpty()) {
-            Map<SeriesKey, Set<String>> nativeOwners = indexOwners(scrape.nativeFamilies.values());
-            collectExtensions(extensions, family -> scrape.addProjection(family,
-                    sample -> ownedByOtherFamily(nativeOwners, family, sample)));
-        }
         scrape.nativeFamilies.values().forEach(family ->
                 addFamily(family, scrape.families, scrape.emitted, sample -> false));
         return new ArrayList<>(scrape.families.values());
-    }
-
-    private static Map<SeriesKey, Set<String>> indexOwners(Iterable<MetricFamilySamples> families) {
-        Map<SeriesKey, Set<String>> owners = new HashMap<>();
-        for (MetricFamilySamples family : families) {
-            for (Sample sample : family.samples) {
-                owners.computeIfAbsent(new SeriesKey(sample), key -> new HashSet<>()).add(family.name);
-            }
-        }
-        return owners;
-    }
-
-    private static boolean ownedByOtherFamily(
-            Map<SeriesKey, Set<String>> ownersBySeries, MetricFamilySamples family, Sample sample) {
-        Set<String> owners = ownersBySeries.get(new SeriesKey(sample));
-        return owners != null && (owners.size() != 1 || !owners.contains(family.name));
-    }
-
-    private void collectExtensions(List<Collector> extensions, Predicate<MetricFamilySamples> accept) {
-        for (Collector collector : extensions) {
-            List<MetricFamilySamples> extensionFamilies;
-            try {
-                extensionFamilies = collector.collect();
-            } catch (RuntimeException | LinkageError e) {
-                ExtensionWarnings warnings = extensionWarnings.computeIfAbsent(collector, key -> new ExtensionWarnings());
-                if (shouldWarn(warnings.lastFailure)) {
-                    log.warn("Unable to collect Prometheus extension {}", collector.getClass().getName(), e);
-                } else {
-                    log.debug("Unable to collect Prometheus extension {}", collector.getClass().getName(), e);
-                }
-                continue;
-            }
-            for (MetricFamilySamples family : extensionFamilies) {
-                if (!accept.test(family)) {
-                    logExtensionCollision(collector, family.name);
-                }
-            }
-        }
-    }
-
-    private void logExtensionCollision(Collector collector, String familyName) {
-        ExtensionWarnings warnings = extensionWarnings.computeIfAbsent(collector, key -> new ExtensionWarnings());
-        String name = safeLogName(familyName);
-        if (shouldWarn(warnings.lastCollision)) {
-            log.warn("Dropped colliding Prometheus family {} from extension {}", name, collector.getClass().getName());
-        } else {
-            log.debug("Dropped colliding Prometheus family {} from extension {}", name, collector.getClass().getName());
-        }
     }
 
     private static boolean shouldWarn(AtomicLong lastWarning) {
@@ -284,11 +202,6 @@ public class WrapperMetricsServlet extends MetricsServlet {
 
     private static String safeLogName(String name) {
         return LOG_CONTROL_CHARACTERS.matcher(name).replaceAll("");
-    }
-
-    private static final class ExtensionWarnings {
-        private final AtomicLong lastFailure = new AtomicLong();
-        private final AtomicLong lastCollision = new AtomicLong();
     }
 
     private static boolean addFamily(MetricFamilySamples family, Map<String, MetricFamilySamples> families,
@@ -330,7 +243,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
         private boolean offer(String nativeName, Supplier<MetricFamilySamples> render) {
             if (nativeName == null) {
                 MetricFamilySamples family = render.get();
-                return family != null && addProjection(family, sample -> false);
+                return family != null && addProjection(family);
             }
             return nativeReadings.computeIfAbsent(nativeName, name -> Optional.ofNullable(render.get()))
                     .map(this::rememberNative).orElse(false);
@@ -341,11 +254,8 @@ public class WrapperMetricsServlet extends MetricsServlet {
             return true;
         }
 
-        private boolean addProjection(MetricFamilySamples family, Predicate<Sample> reserved) {
+        private boolean addProjection(MetricFamilySamples family) {
             return addFamily(family, families, emitted, sample -> {
-                if (reserved.test(sample)) {
-                    return true;
-                }
                 NativeClaim claim = nativeClaims.get(sample.name);
                 if (!sample.labelNames.isEmpty() || claim == null || claim.matchesFamily(family)
                         || families.containsKey(claim.family)) {

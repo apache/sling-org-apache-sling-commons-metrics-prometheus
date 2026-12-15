@@ -21,7 +21,6 @@ import java.io.StringWriter;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -43,65 +42,12 @@ import io.prometheus.client.Collector.MetricFamilySamples;
 import io.prometheus.client.Collector.MetricFamilySamples.Sample;
 import io.prometheus.client.Collector.Type;
 import io.prometheus.client.CollectorRegistry;
-import io.prometheus.client.dropwizard.DropwizardExports;
 import io.prometheus.client.exporter.common.TextFormat;
 import org.junit.Assert;
 import org.junit.Test;
 
 /** Tests mixed-version scrape assembly in {@link WrapperMetricsServlet}. */
 public class WrapperMetricsServletTest {
-    /** A failed extension or cross-family collision must not hide native or unrelated metrics. */
-    @Test
-    public void preservesNativeSeriesWhenAnotherFamilyOrCollectorFails() throws Exception {
-        MetricRegistry registry = new MetricRegistry();
-        registry.counter("oak_latency_count").inc(7);
-        registry.counter("oak_operations").inc(3);
-        registry.timer("oak_document_find").update(1, TimeUnit.SECONDS);
-        Collector nativeExports = new DropwizardExports(registry);
-        Collector failing = new Collector() {
-            @Override
-            public List<MetricFamilySamples> collect() {
-                throw new IllegalStateException("test collector unavailable");
-            }
-        };
-        Collector healthy = fixed(List.of(
-                new MetricFamilySamples("oak_latency", Type.SUMMARY, "latency",
-                        List.of(sample("oak_latency_count", 42))),
-                new MetricFamilySamples("oak_document_find_count", Type.GAUGE, "collision",
-                        List.of(sample("oak_document_find_count", 42))),
-                new MetricFamilySamples("oak_operations", Type.GAUGE, "operations",
-                        List.of(sample("oak_operations", 11))),
-                new MetricFamilySamples("oak_ready", Type.GAUGE, "ready", List.of(sample("oak_ready", 1)))));
-        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
-
-        try (StringWriter text = new StringWriter()) {
-            TextFormat.write004(text,
-                    Collections.enumeration(servlet.collectFamilies(nativeExports, List.of(failing, healthy))));
-            String scrape = text.toString();
-            Assert.assertEquals(1, scrape.lines().filter(line -> line.startsWith("oak_latency_count ")).count());
-            Assert.assertEquals(1, scrape.lines().filter(line -> line.startsWith("oak_document_find_count ")).count());
-            Assert.assertTrue(scrape.contains("oak_latency_count 7.0\n"));
-            Assert.assertTrue(scrape.contains("oak_document_find_count 1.0\n"));
-            Assert.assertTrue(scrape.contains("oak_operations 11.0\n"));
-            Assert.assertTrue(scrape.contains("oak_ready 1.0\n"));
-        } finally {
-            servlet.deactivate();
-        }
-    }
-
-    /** The servlet uses the legacy collector's output directly when there is no extension. */
-    @Test
-    public void returnsNativeCollectionDirectlyWithoutExtensions() {
-        List<MetricFamilySamples> nativeFamilies = List.of(
-                new MetricFamilySamples("native", Type.GAUGE, "native", List.of(sample("native", 7))));
-        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
-        try {
-            Assert.assertSame(nativeFamilies, servlet.collectFamilies(fixed(nativeFamilies), List.of()));
-        } finally {
-            servlet.deactivate();
-        }
-    }
-
     /** Bound registries export existing and live metrics, then stop contributing when unbound. */
     @Test
     public void tracksNativeMetricAdditionsAndRemovalsAcrossRegistryBindings() {
@@ -243,57 +189,6 @@ public class WrapperMetricsServletTest {
         }
     }
 
-    /** Extension precedence compares complete label sets, irrespective of label ordering. */
-    @Test
-    public void rejectsDuplicateExtensionSamplesWithoutHidingOtherLabelSets() {
-        Sample first = new Sample("operations_count", List.of("site", "role"), List.of("a", "author"), 1);
-        Sample reordered = new Sample("operations_count", List.of("role", "site"), List.of("author", "a"), 2);
-        Sample distinct = new Sample("operations_count", List.of("role", "site"), List.of("author", "b"), 3);
-        Collector preferred = fixed(List.of(new MetricFamilySamples("operations", Type.SUMMARY, "operations",
-                List.of(first))));
-        Collector other = fixed(List.of(
-                new MetricFamilySamples("operations", Type.SUMMARY, "shadowed", List.of(distinct)),
-                new MetricFamilySamples("alias", Type.GAUGE, "duplicate labels", List.of(reordered)),
-                new MetricFamilySamples("repeated", Type.GAUGE, "duplicate samples",
-                        List.of(sample("repeated", 4), sample("repeated", 5))),
-                new MetricFamilySamples("operations_count", Type.GAUGE, "distinct labels", List.of(distinct))));
-        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
-        try {
-            List<MetricFamilySamples> families = servlet.collectFamilies(fixed(List.of()), List.of(preferred, other));
-            Assert.assertEquals(2, families.size());
-            Assert.assertEquals("operations", families.get(0).name);
-            Assert.assertEquals(List.of(first), families.get(0).samples);
-            Assert.assertEquals("operations_count", families.get(1).name);
-            Assert.assertEquals(List.of(distinct), families.get(1).samples);
-        } finally {
-            servlet.deactivate();
-        }
-    }
-
-    /** Extensions can override a native family, but cannot take a quantile by using a different family name. */
-    @Test
-    public void preservesExtensionPrecedenceWithView() {
-        MetricFamilySamples extension = new MetricFamilySamples("oak_operations", Type.GAUGE, "extension",
-                List.of(sample("oak_operations", 11)));
-        MetricFamilySamples nativeFamily = new MetricFamilySamples("oak_operations", Type.GAUGE, "native",
-                List.of(sample("oak_operations", 3)));
-        Sample quantile = new Sample("oak_latency", List.of("quantile"), List.of("0.5"), 4);
-        MetricFamilySamples summary = new MetricFamilySamples("oak_latency", Type.SUMMARY, "native",
-                List.of(quantile, sample("oak_latency_count", 1), sample("oak_latency_sum", 4)));
-        MetricFamilySamples alias = new MetricFamilySamples("latency_alias", Type.GAUGE, "extension",
-                List.of(new Sample("oak_latency", List.of("quantile"), List.of("0.5"), 99)));
-        WrapperMetricsServlet servlet = new WrapperMetricsServlet();
-        try {
-            Assert.assertEquals(List.of(extension, summary),
-                    servlet.collectView(List.of(fixed(List.of(extension, alias))), (names, offer) -> {
-                        Assert.assertTrue(offer.test("oak_operations", () -> nativeFamily));
-                        Assert.assertTrue(offer.test("oak_latency", () -> summary));
-                    }));
-        } finally {
-            servlet.deactivate();
-        }
-    }
-
     /** Only a renderable native gauge reserves its sample, and the scrape never reads it twice. */
     @Test
     public void resolvesContestedGaugeOnlyOncePerScrape() {
@@ -310,7 +205,7 @@ public class WrapperMetricsServletTest {
         WrapperMetricsServlet servlet = new WrapperMetricsServlet();
         try {
             servlet.bindMetricRegistry(registry, properties);
-            Assert.assertEquals(List.of(summary), servlet.collectView(List.of(), (names, offer) -> {
+            Assert.assertEquals(List.of(summary), servlet.collectView((names, offer) -> {
                 Assert.assertTrue(offer.test(null, () -> summary));
                 Assert.assertFalse(offer.test("oak_latency_count", () -> {
                     throw new AssertionError("Native gauge was already evaluated");
@@ -319,7 +214,7 @@ public class WrapperMetricsServletTest {
             Assert.assertEquals(1, reads.get());
 
             value.set(7);
-            List<MetricFamilySamples> families = servlet.collectView(List.of(), (names, offer) -> {
+            List<MetricFamilySamples> families = servlet.collectView((names, offer) -> {
                 registry.remove("latency_count");
                 Assert.assertFalse(offer.test(null, () -> summary));
             });
@@ -339,7 +234,7 @@ public class WrapperMetricsServletTest {
         try {
             IllegalStateException failure = new IllegalStateException("test view failure");
             Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class,
-                    () -> servlet.collectView(List.of(), (names, offer) -> {
+                    () -> servlet.collectView((names, offer) -> {
                         offer.test(null, () -> new MetricFamilySamples("partial", Type.GAUGE, "test",
                                 List.of(sample("partial", 1))));
                         throw failure;
@@ -462,7 +357,7 @@ public class WrapperMetricsServletTest {
             registry.counter("late").inc();
             Assert.assertNull(CollectorRegistry.defaultRegistry.getSampleValue("failed_ready"));
             Assert.assertNull(CollectorRegistry.defaultRegistry.getSampleValue("failed_late"));
-            servlet.collectView(List.of(), (prefixes, accept) -> Assert.assertFalse(prefixes.containsKey(23L)));
+            servlet.collectView((prefixes, accept) -> Assert.assertFalse(prefixes.containsKey(23L)));
         } finally {
             servlet.deactivate();
         }
@@ -533,7 +428,7 @@ public class WrapperMetricsServletTest {
         WrapperMetricsServlet servlet = new WrapperMetricsServlet();
         try {
             servlet.bindMetricRegistry(registry, properties);
-            Assert.assertEquals(List.of(projection), servlet.collectView(List.of(), (names, offer) -> {
+            Assert.assertEquals(List.of(projection), servlet.collectView((names, offer) -> {
                 Assert.assertTrue(offer.test(null, () -> projection));
             }));
         } finally {
@@ -544,14 +439,5 @@ public class WrapperMetricsServletTest {
 
     private static Sample sample(String name, double value) {
         return new Sample(name, List.of(), List.of(), value);
-    }
-
-    private static Collector fixed(List<MetricFamilySamples> families) {
-        return new Collector() {
-            @Override
-            public List<MetricFamilySamples> collect() {
-                return families;
-            }
-        };
     }
 }

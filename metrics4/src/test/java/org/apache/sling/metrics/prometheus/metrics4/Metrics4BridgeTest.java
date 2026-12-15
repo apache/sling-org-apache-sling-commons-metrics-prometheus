@@ -15,7 +15,6 @@
  */
 package org.apache.sling.metrics.prometheus.metrics4;
 
-import java.util.HashMap;
 import java.util.Hashtable;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;

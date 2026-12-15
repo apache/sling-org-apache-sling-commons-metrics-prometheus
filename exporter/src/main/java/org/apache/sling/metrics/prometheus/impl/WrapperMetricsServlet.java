@@ -233,17 +233,19 @@ public class WrapperMetricsServlet extends MetricsServlet {
             }
             for (MetricFamilySamples family : extensionFamilies) {
                 if (!accept.test(family)) {
-                    ExtensionWarnings warnings = extensionWarnings.computeIfAbsent(collector, key -> new ExtensionWarnings());
-                    String name = LOG_CONTROL_CHARACTERS.matcher(family.name).replaceAll("");
-                    if (shouldWarn(warnings.lastCollision)) {
-                        log.warn("Dropped colliding Prometheus family {} from extension {}", name,
-                                collector.getClass().getName());
-                    } else {
-                        log.debug("Dropped colliding Prometheus family {} from extension {}", name,
-                                collector.getClass().getName());
-                    }
+                    logExtensionCollision(collector, family.name);
                 }
             }
+        }
+    }
+
+    private void logExtensionCollision(Collector collector, String familyName) {
+        ExtensionWarnings warnings = extensionWarnings.computeIfAbsent(collector, key -> new ExtensionWarnings());
+        String name = LOG_CONTROL_CHARACTERS.matcher(familyName).replaceAll("");
+        if (shouldWarn(warnings.lastCollision)) {
+            log.warn("Dropped colliding Prometheus family {} from extension {}", name, collector.getClass().getName());
+        } else {
+            log.debug("Dropped colliding Prometheus family {} from extension {}", name, collector.getClass().getName());
         }
     }
 

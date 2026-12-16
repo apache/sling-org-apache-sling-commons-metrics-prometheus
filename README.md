@@ -51,9 +51,9 @@ A recommended feature model file for deploying this bundle and additional depend
 
 ### Dropwizard Metrics 4 alongside Metrics 3
 
-Keep the Dropwizard Metrics 3 bundles and upgrade the exporter and companion
-together so that the exporter can collect both versions through the shared view. Add
-`org.apache.sling:org.apache.sling.commons.metrics.prometheus.metrics4` and
+Keep the Dropwizard Metrics 3 bundles and install the optional companion from
+[Sling Whiteboard](https://github.com/apache/sling-whiteboard/tree/master/sling-metrics-prometheus-metrics4).
+Add `org.apache.sling:org.apache.sling.commons.metrics.prometheus.metrics4` and
 Dropwizard `metrics-core` 4.x to the same OSGi framework. Upgrade Sling Commons
 Metrics to a build containing the SLING-11500 reporting API before installing
 the Java 17 companion. When the companion is active, `/metrics` reads both versions
@@ -76,9 +76,11 @@ Web Console path requires Jakarta Servlet and the Felix Inventory API, separate
 from the `javax.servlet` API used by `/metrics`. After deployment, check for a
 known series from each Metrics version in the same `/metrics` scrape.
 
-Build and run the mixed-version integration test with `mvn -Pmetrics4 clean verify`.
-Until the reporting API is released, first install the Sling Commons Metrics
-`2.0.1-SNAPSHOT` containing SLING-11500 in the local Maven repository. The test
+Run the mixed-version integration test with
+`mvn -f sling-metrics-prometheus-metrics4/pom.xml clean verify` from the Sling
+Whiteboard checkout. Until the compatible versions are published, first run
+`mvn install` in the Sling Commons Metrics and this exporter checkout to install
+the SLING-11500 builds in the local Maven repository. The test
 switches the companion on and off in Felix while leaving the producer registries
 running. It exercises the real servlet and inventory services without requiring
 an AEM instance.

@@ -96,8 +96,7 @@ public class WrapperMetricsServlet extends MetricsServlet {
     private final ReentrantLock nativeRegistryLock = new ReentrantLock();
     // Under nativeRegistryLock; the first candidate owns the aggregate entry until it is removed.
     private final Map<String, Map<CopyMetricRegistryListener, Metric>> nativeCandidates = new HashMap<>();
-    @SuppressWarnings("squid:S2226")
-    private Collector exports;
+    private final Collector exports;
     private final Logger log = LoggerFactory.getLogger(getClass());
     private final AtomicLong lastNativeCollision = new AtomicLong();
     

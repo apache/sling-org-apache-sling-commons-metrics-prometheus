@@ -323,7 +323,9 @@ public class WrapperMetricsServlet extends MetricsServlet {
             }
             throw failure;
         }
-        log.info("Bound Metrics Registry {} ", safeLogName(name));
+        if (log.isInfoEnabled()) {
+            log.info("Bound Metrics Registry {} ", safeLogName(name));
+        }
     }
 
     void unbindMetricRegistry(MetricRegistry metricRegistry, Map<String, Object> properties) {
@@ -335,7 +337,9 @@ public class WrapperMetricsServlet extends MetricsServlet {
         if (serviceId instanceof Long) {
             nativePrefixes.remove(serviceId);
         }
-        log.info("Unbound Metrics Registry {} ", safeLogName(name));
+        if (log.isInfoEnabled()) {
+            log.info("Unbound Metrics Registry {} ", safeLogName(name));
+        }
     }
 
     private String registryName(MetricRegistry metricRegistry, Map<String, Object> properties) {

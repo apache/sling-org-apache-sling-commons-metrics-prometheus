@@ -45,6 +45,7 @@
                         </goals>
                         <configuration>
                             <bnd><![CDATA[
+# hotspot is only used for the DefaultJvmMetricsRegistrar, which is optional
 Import-Package: io.prometheus.client.hotspot;resolution:=optional,*
                                 ]]></bnd>
                         </configuration>

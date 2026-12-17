@@ -143,16 +143,6 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
     }
 
-    private void sendScrapeError(HttpServletResponse response) {
-        if (!response.isCommitted()) {
-            try {
-                response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
-            } catch (IOException e) {
-                log.debug("Unable to write the Prometheus error response", e);
-            }
-        }
-    }
-
     @Reference(service = BiConsumer.class, target = "(sling.metrics.prometheus.view=true)",
             cardinality = ReferenceCardinality.OPTIONAL, policy = ReferencePolicy.DYNAMIC)
     void bindViewCollector(BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>> collector) {
@@ -163,25 +153,6 @@ public class WrapperMetricsServlet extends MetricsServlet {
         viewCollector.compareAndSet(collector, null);
     }
 
-    private static final class ScrapeResponse extends MetricsServlet {
-        private static final long serialVersionUID = 1L;
-
-        private ScrapeResponse(List<MetricFamilySamples> families) {
-            // Delegate format negotiation without collecting again after opening the response.
-            super(new CollectorRegistry(false) {
-                @Override
-                public Enumeration<MetricFamilySamples> filteredMetricFamilySamples(Set<String> names) {
-                    return Collections.enumeration(families);
-                }
-            });
-        }
-
-        private void write(HttpServletRequest request, HttpServletResponse response)
-                throws ServletException, IOException {
-            super.doGet(request, response);
-        }
-    }
-
     List<MetricFamilySamples> collectView(
             BiConsumer<Map<Long, String>, BiPredicate<String, Supplier<MetricFamilySamples>>> shared) {
         SharedScrape scrape = new SharedScrape();
@@ -190,6 +161,16 @@ public class WrapperMetricsServlet extends MetricsServlet {
         scrape.nativeFamilies.values().forEach(family ->
                 addFamily(family, scrape.families, scrape.emitted, sample -> false));
         return new ArrayList<>(scrape.families.values());
+    }
+
+    private void sendScrapeError(HttpServletResponse response) {
+        if (!response.isCommitted()) {
+            try {
+                response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            } catch (IOException e) {
+                log.debug("Unable to write the Prometheus error response", e);
+            }
+        }
     }
 
     private static boolean shouldWarn(AtomicLong lastWarning) {
@@ -218,81 +199,6 @@ public class WrapperMetricsServlet extends MetricsServlet {
         emitted.addAll(keys);
         families.put(family.name, family);
         return true;
-    }
-
-    private final class SharedScrape {
-        private final Map<String, NativeClaim> nativeClaims = new HashMap<>();
-        private final Map<String, Optional<MetricFamilySamples>> nativeReadings = new HashMap<>();
-        private final Map<String, MetricFamilySamples> nativeFamilies = new LinkedHashMap<>();
-        private final Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
-        private final Set<SeriesKey> emitted = new HashSet<>();
-
-        private SharedScrape() {
-            metrics.getMetrics().forEach((name, metric) -> {
-                String family = Collector.sanitizeMetricName(metric instanceof Meter ? name + "_total" : name);
-                NativeClaim claim = new NativeClaim(name, family, metric);
-                if (metric instanceof Timer || metric instanceof Histogram) {
-                    nativeClaims.putIfAbsent(family + "_count", claim);
-                } else {
-                    nativeClaims.put(family, claim);
-                }
-            });
-        }
-
-        private boolean offer(String nativeName, Supplier<MetricFamilySamples> render) {
-            if (nativeName == null) {
-                MetricFamilySamples family = render.get();
-                return family != null && addProjection(family);
-            }
-            return nativeReadings.computeIfAbsent(nativeName, name -> Optional.ofNullable(render.get()))
-                    .map(this::rememberNative).orElse(false);
-        }
-
-        private boolean rememberNative(MetricFamilySamples family) {
-            nativeFamilies.putIfAbsent(family.name, family);
-            return true;
-        }
-
-        private boolean addProjection(MetricFamilySamples family) {
-            return addFamily(family, families, emitted, sample -> {
-                NativeClaim claim = nativeClaims.get(sample.name);
-                if (!sample.labelNames.isEmpty() || claim == null || claim.matchesFamily(family)
-                        || families.containsKey(claim.family)) {
-                    return false;
-                }
-                // Render a contested native metric only once, even if it is removed during this scrape.
-                return nativeReadings.computeIfAbsent(claim.name, name -> capture(claim))
-                        .map(this::rememberNative).orElse(false);
-            });
-        }
-
-        private Optional<MetricFamilySamples> capture(NativeClaim claim) {
-            MetricRegistry snapshot = new MetricRegistry();
-            snapshot.register(claim.name, claim.metric);
-            try {
-                return new DropwizardExports(snapshot).collect().stream().findFirst();
-            } catch (RuntimeException | LinkageError e) {
-                log.warn("Unable to render conflicting native metric {}", safeLogName(claim.name), e);
-                return Optional.empty();
-            }
-        }
-    }
-
-    private static final class NativeClaim {
-        private final String name;
-        private final String family;
-        private final Metric metric;
-
-        private NativeClaim(String name, String family, Metric metric) {
-            this.name = name;
-            this.family = family;
-            this.metric = metric;
-        }
-
-        private boolean matchesFamily(MetricFamilySamples candidate) {
-            return family.equals(candidate.name) || metric instanceof Meter && candidate.type == Collector.Type.COUNTER
-                    && family.equals(candidate.name + "_total");
-        }
     }
 
     @Deactivate
@@ -348,10 +254,207 @@ public class WrapperMetricsServlet extends MetricsServlet {
         return name;
     }
 
+    /**
+     * Writes pre-collected metric families using the Prometheus servlet's response handling.
+     *
+     * <p>The adapter registry returns the supplied, already-filtered families without
+     * querying collectors again. This lets the enclosing servlet finish collection
+     * before opening the response writer, so collection failures can produce an error
+     * instead of a partially written metrics response. Content negotiation and
+     * serialization remain delegated to {@link MetricsServlet}.</p>
+     */
+    private static final class ScrapeResponse extends MetricsServlet {
+        private static final long serialVersionUID = 1L;
+
+        /**
+         * Binds response rendering to the families collected for a single request.
+         *
+         * @param families already-filtered families, retained without copying; must not
+         *                 be modified while the response is being written
+         */
+        private ScrapeResponse(List<MetricFamilySamples> families) {
+            super(new CollectorRegistry(false) {
+                @Override
+                public Enumeration<MetricFamilySamples> filteredMetricFamilySamples(Set<String> names) {
+                    return Collections.enumeration(families);
+                }
+            });
+        }
+
+        /**
+         * Delegates response formatting and writing without collecting metrics again.
+         *
+         * @param request original scrape request used for content negotiation
+         * @param response destination for the formatted metric families
+         * @throws ServletException if the delegated servlet cannot process the request
+         * @throws IOException if the response cannot be written
+         */
+        private void write(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+            super.doGet(request, response);
+        }
+    }
+
+    /**
+     * Resolves projected and native metric families for one shared-view scrape.
+     *
+     * <p>Projected families are accepted first; renderable native families are retained
+     * for the final merge in {@link WrapperMetricsServlet#collectView(BiConsumer)}.
+     * A projection cannot take an unlabelled sample owned by a different, renderable
+     * native family. Family and series collisions reject the whole candidate family
+     * rather than publishing only some of its samples.</p>
+     *
+     * <p>Native metric references are captured at construction, but their values are
+     * read lazily. Readings, including empty results, are cached by native metric name
+     * so collision checks do not repeatedly evaluate a gauge or lose its identity if
+     * it is removed during collection. Instances are confined to one collection.</p>
+     */
+    private final class SharedScrape {
+        private final Map<String, NativeClaim> nativeClaims = new HashMap<>();
+        private final Map<String, Optional<MetricFamilySamples>> nativeReadings = new HashMap<>();
+        private final Map<String, MetricFamilySamples> nativeFamilies = new LinkedHashMap<>();
+        private final Map<String, MetricFamilySamples> families = new LinkedHashMap<>();
+        private final Set<SeriesKey> emitted = new HashSet<>();
+
+        /**
+         * Indexes native sample ownership using Prometheus name sanitization and the
+         * meter {@code _total} and timer/histogram {@code _count} suffixes.
+         */
+        private SharedScrape() {
+            metrics.getMetrics().forEach((name, metric) -> {
+                String family = Collector.sanitizeMetricName(metric instanceof Meter ? name + "_total" : name);
+                NativeClaim claim = new NativeClaim(name, family, metric);
+                if (metric instanceof Timer || metric instanceof Histogram) {
+                    nativeClaims.putIfAbsent(family + "_count", claim);
+                } else {
+                    nativeClaims.put(family, claim);
+                }
+            });
+        }
+
+        /**
+         * Renders a projected candidate immediately or retains a cached native reading.
+         *
+         * @param nativeName registry-qualified native metric name, or {@code null} for a projection
+         * @param render lazy renderer whose {@code null} result means no family can be produced
+         * @return whether the projection was accepted or a renderable native reading was
+         *         retained; retained native families still undergo final collision checks
+         */
+        private boolean offer(String nativeName, Supplier<MetricFamilySamples> render) {
+            if (nativeName == null) {
+                MetricFamilySamples family = render.get();
+                return family != null && addProjection(family);
+            }
+            return nativeReadings.computeIfAbsent(nativeName, name -> Optional.ofNullable(render.get()))
+                    .map(this::rememberNative).orElse(false);
+        }
+
+        /**
+         * Keeps the first native reading for a family without reserving its series yet.
+         *
+         * @return {@code true} to indicate that a renderable native reading is available
+         */
+        private boolean rememberNative(MetricFamilySamples family) {
+            nativeFamilies.putIfAbsent(family.name, family);
+            return true;
+        }
+
+        /**
+         * Accepts a projection only if all its samples pass the collision checks.
+         * Contested unlabelled samples trigger a cached native read: a renderable native
+         * family keeps ownership, while an empty reading allows the projection through.
+         *
+         * @return whether the entire family was added to this scrape
+         */
+        private boolean addProjection(MetricFamilySamples family) {
+            return addFamily(family, families, emitted, sample -> {
+                NativeClaim claim = nativeClaims.get(sample.name);
+                if (!sample.labelNames.isEmpty() || claim == null || claim.matchesFamily(family)
+                        || families.containsKey(claim.family)) {
+                    return false;
+                }
+                // Render a contested native metric only once, even if it is removed during this scrape.
+                return nativeReadings.computeIfAbsent(claim.name, name -> capture(claim))
+                        .map(this::rememberNative).orElse(false);
+            });
+        }
+
+        /**
+         * Renders the captured native metric in isolation, even if it has since been
+         * removed from the aggregate registry. Rendering failures are logged and leave
+         * the contested sample available to a projection.
+         *
+         * @return the native family, or empty if rendering fails or produces no family
+         */
+        private Optional<MetricFamilySamples> capture(NativeClaim claim) {
+            MetricRegistry snapshot = new MetricRegistry();
+            snapshot.register(claim.name, claim.metric);
+            try {
+                return new DropwizardExports(snapshot).collect().stream().findFirst();
+            } catch (RuntimeException | LinkageError e) {
+                log.warn("Unable to render conflicting native metric {}", safeLogName(claim.name), e);
+                return Optional.empty();
+            }
+        }
+    }
+
+    /**
+     * Identifies the native metric that may own a contested Prometheus sample.
+     *
+     * <p>The original registry name supports isolated rendering, while the sanitized
+     * family name supports collision checks. The metric reference preserves the
+     * captured instance, not its value, if the registry entry is removed or replaced.
+     * {@link SharedScrape} confirms ownership by checking whether it can be rendered.</p>
+     */
+    private static final class NativeClaim {
+        private final String name;
+        private final String family;
+        private final Metric metric;
+
+        /**
+         * Captures a native metric's identity without evaluating it.
+         *
+         * @param name registry-qualified name before Prometheus sanitization
+         * @param family sanitized family name, including {@code _total} for meters
+         * @param metric native instance to retain for lazy rendering
+         */
+        private NativeClaim(String name, String family, Metric metric) {
+            this.name = name;
+            this.family = family;
+            this.metric = metric;
+        }
+
+        /**
+         * Recognizes the claimed family so a same-family projection is not treated as
+         * a competing owner. Counter families may omit the {@code _total} suffix that
+         * is present in a native meter's sample name.
+         *
+         * @return whether the candidate matches the claimed family name or its counter equivalent
+         */
+        private boolean matchesFamily(MetricFamilySamples candidate) {
+            return family.equals(candidate.name) || metric instanceof Meter && candidate.type == Collector.Type.COUNTER
+                    && family.equals(candidate.name + "_total");
+        }
+    }
+
+    /**
+     * Identifies a Prometheus time series when checking for duplicate samples.
+     *
+     * <p>Identity consists of the exported sample name and its label name/value pairs,
+     * independent of label order. Sample values and timestamps are deliberately
+     * excluded: different readings of the same series still collide within a scrape.
+     * Label pairs are copied so later changes to the sample's lists cannot change a
+     * key already stored in the emitted-series set.</p>
+     */
     private static final class SeriesKey {
         private final String name;
         private final Map<String, String> labels;
 
+        /**
+         * Captures series identity without retaining the sample's mutable label lists.
+         *
+         * @param sample exported sample with one value for each label name
+         */
         private SeriesKey(Sample sample) {
             name = sample.name;
             labels = new HashMap<>();
@@ -361,6 +464,11 @@ public class WrapperMetricsServlet extends MetricsServlet {
         }
 
 
+        /**
+         * Compares sample names and label pairs without considering label order.
+         *
+         * @return {@code true} only for another key identifying the same series
+         */
         @Override
         public boolean equals(Object other) {
             if (!(other instanceof SeriesKey)) {
@@ -370,12 +478,31 @@ public class WrapperMetricsServlet extends MetricsServlet {
             return name.equals(key.name) && labels.equals(key.labels);
         }
 
+        /**
+         * Hashes the same name and order-independent label pairs used by {@link #equals(Object)}.
+         *
+         * @return hash code for this series identity
+         */
         @Override
         public int hashCode() {
             return Objects.hash(name, labels);
         }
     }
     
+    /**
+     * Mirrors a child registry's supported metrics into the aggregate native registry.
+     *
+     * <p>Metric instances are shared, not copied, under registry-prefixed names. When
+     * several children contribute the same qualified name, the first candidate owns
+     * the aggregate entry. Later candidates remain available for promotion when that
+     * owner withdraws; removing a non-owner leaves the exported metric unchanged.</p>
+     *
+     * <p>Callbacks reconcile the child's current registry contents rather than trusting
+     * event payloads, since notifications can arrive out of order. Ownership changes,
+     * contributed names and the stopped flag are guarded by
+     * {@link WrapperMetricsServlet#nativeRegistryLock}.
+     * Once stopped, this listener ignores callbacks already in flight.</p>
+     */
     private final class CopyMetricRegistryListener implements MetricRegistryListener {
 
         private final MetricRegistry child;
@@ -383,11 +510,25 @@ public class WrapperMetricsServlet extends MetricsServlet {
         private final Set<String> contributed = new HashSet<>();
         private boolean stopped;
 
+        /**
+         * Prepares a child registry for mirroring without registering the listener yet.
+         *
+         * @param child registry whose metrics remain the source of truth
+         * @param name registry prefix applied before Prometheus name sanitization
+         */
         private CopyMetricRegistryListener(MetricRegistry child, String name) {
             this.child = child;
             this.name = name;
         }
         
+        /**
+         * Registers for future changes and imports metrics replayed by the child registry.
+         * If registration or replay fails, removes any partial contributions before
+         * propagating the failure.
+         *
+         * @throws RuntimeException if listener registration or metric reconciliation fails
+         * @throws LinkageError if registration or replay encounters incompatible metric classes
+         */
         public void start() {
             try {
                 child.addListener(this);
@@ -397,6 +538,11 @@ public class WrapperMetricsServlet extends MetricsServlet {
             }
         }
         
+        /**
+         * Detaches from the child and withdraws every contribution under the ownership
+         * lock, promoting other candidates where necessary. Marks this listener stopped
+         * so delayed callbacks cannot restore its contributions.
+         */
         public void stop() {
             child.removeListener(this);
             nativeRegistryLock.lock();
@@ -461,6 +607,16 @@ public class WrapperMetricsServlet extends MetricsServlet {
             reconcileMetric(name);
         }
 
+        /**
+         * Reconciles one child entry with its current aggregate ownership.
+         *
+         * <p>Absent or unsupported metrics withdraw this listener's candidate. Supported
+         * metrics add or update it, replacing the aggregate instance only when this
+         * listener owns the name. Repeated notifications for the same instance and
+         * notifications received after stopping have no effect.</p>
+         *
+         * @param metricName unprefixed name used to read the child's current metric
+         */
         private void reconcileMetric(String metricName) {
             String qualifiedName = getMetricName(metricName);
             boolean duplicate;
@@ -506,6 +662,16 @@ public class WrapperMetricsServlet extends MetricsServlet {
             }
         }
 
+        /**
+         * Withdraws this listener's candidate, promoting the next candidate only if the
+         * departing entry owned the aggregate metric. Removes ownership bookkeeping
+         * when no candidates remain.
+         *
+         * <p>The caller must hold {@link WrapperMetricsServlet#nativeRegistryLock}, and
+         * this listener must have a candidate registered under the supplied name.</p>
+         *
+         * @param qualifiedName registry-prefixed name in the aggregate registry
+         */
         private void removeCandidate(String qualifiedName) {
             Map<CopyMetricRegistryListener, Metric> candidates = nativeCandidates.get(qualifiedName);
             boolean winning = candidates.keySet().iterator().next() == this;
@@ -520,6 +686,11 @@ public class WrapperMetricsServlet extends MetricsServlet {
             }
         }
 
+        /**
+         * Namespaces a child metric without applying Prometheus name sanitization.
+         *
+         * @return aggregate registry name in {@code <registry>_<metric>} form
+         */
         private String getMetricName(String metricName) {
             return name + "_" + metricName;
         }

@@ -20,11 +20,15 @@ import org.osgi.service.metatype.annotations.AttributeDefinition;
 import org.osgi.service.metatype.annotations.ObjectClassDefinition;
 
 /**
- * Allows to configure the path the metrics exporter servlet will be registered to.
+ * Configures the scrape endpoint while retaining the existing metatype identifier.
  */
-@ObjectClassDefinition(description = "Configuration for the Prometheus Metrics Exporter", name = "Prometheus Metrics Exporter")
-@interface WrapperMetricsServletConfiguration {
+@ObjectClassDefinition(
+        id = "org.apache.sling.metrics.prometheus.impl.WrapperMetricsServletConfiguration",
+        description = "Configuration for the Prometheus Metrics Exporter",
+        name = "Prometheus Metrics Exporter")
+@interface PrometheusMetricsServletConfiguration {
 
+    /** @return the path at which the HTTP Whiteboard registers the scrape endpoint */
     @AttributeDefinition(name = "Servlet Path", description = "Path under which the Prometheus Metrics servlet is registered")
     String osgi_http_whiteboard_servlet_pattern() default "/metrics";
 

@@ -5,15 +5,19 @@
 # Apache Sling Commons Prometheus Metrics Exporter
 
 An [Apache Sling](https://sling.apache.org) bundle that exposes JVM metrics and
-multiple Dropwizard Metrics 3 registries at `/metrics`. Optional
-[Metrics 4 support](#metrics-4-via-sling-whiteboard) uses a separate adapter.
+the Sling Commons Metrics reporting view at `/metrics`. The view includes native
+Dropwizard Metrics 3 registries and sources published by optional adapters.
 
 ## Metrics 3 deployment
 
-The exporter uses `simpleclient_dropwizard` for Metrics 3 and supports Prometheus
-simpleclient versions through 0.10.0. Version 0.11.0 introduced tracer/OpenTelemetry
-dependencies without the required OSGi bundle metadata. Do not replace the legacy
-collector with a Metrics 4 build; use the adapter below.
+Use Java 17 or newer and Sling Commons Metrics with the SLING-11500 reporting API
+([apache/sling-org-apache-sling-commons-metrics#14](https://github.com/apache/sling-org-apache-sling-commons-metrics/pull/14)).
+Metrics 3 producers must share a Metrics 3 package provider in the range `[3.2,4)`
+with Commons Metrics. Upgrade Metrics 3.1 installations and refresh affected
+bundles before switching exporters. The exporter does not import Dropwizard or require
+`simpleclient_dropwizard`. It supports Prometheus simpleclient versions through
+0.10.0; 0.11.0 introduced tracer/OpenTelemetry dependencies without the required
+OSGi bundle metadata.
 
 Example Sling feature model:
 
@@ -23,9 +27,9 @@ Example Sling feature model:
     { "id": "io.prometheus/simpleclient/0.10.0", "start-order": 20 },
     { "id": "io.prometheus/simpleclient_common/0.10.0", "start-order": 20 },
     { "id": "io.prometheus/simpleclient_servlet/0.10.0", "start-order": 20 },
-    { "id": "io.prometheus/simpleclient_dropwizard/0.10.0", "start-order": 20 },
     { "id": "io.prometheus/simpleclient_hotspot/0.10.0", "start-order": 20 },
-    { "id": "org.apache.sling/org.apache.sling.commons.metrics.prometheus/1.0-SNAPSHOT", "start-order": 20 }
+    { "id": "org.apache.sling/org.apache.sling.commons.metrics/2.0.1-SNAPSHOT", "start-order": 20 },
+    { "id": "org.apache.sling/org.apache.sling.commons.metrics.prometheus/0.1.3-SNAPSHOT", "start-order": 20 }
   ]
 }
 ```
@@ -41,30 +45,27 @@ reporting view.
 
 Keep the Metrics 3 deployment above and add:
 
-- Java 17 or newer for the adapter.
-- Sling Commons Metrics with the SLING-11500 reporting API from
-  [apache/sling-org-apache-sling-commons-metrics#13](https://github.com/apache/sling-org-apache-sling-commons-metrics/pull/13).
 - Dropwizard `metrics-core` 4.x alongside Metrics 3.
 - The Whiteboard adapter bundle:
   `org.apache.sling:org.apache.sling.commons.metrics.prometheus.metrics4`.
 
-**Wiring:** both Prometheus bundles must share a simpleclient package provider.
-The exporter and Sling Commons Metrics must share a compatible Metrics 3 bundle;
-upgrade and refresh older Metrics 3.1 wiring if necessary.
-
-The shared view also feeds the Sling Web Console, which additionally requires
-Jakarta Servlet and the Felix Inventory API. `/metrics` still uses `javax.servlet`.
+The shared view feeds the Sling Web Console even without the exporter. The
+Web Console additionally requires Jakarta Servlet and the Felix Inventory API.
+`/metrics` still uses `javax.servlet`.
 Verify a known series from each Metrics version in the same scrape.
 
 ### Reporting behavior
 
-- With the adapter's view service, `/metrics` reports both versions. Without it,
-  standalone Metrics 3 reporting needs neither the adapter nor the reporting API.
+- With the adapter installed, `/metrics` reports both versions. Without it,
+  the same exporter continues to report native Metrics 3 readings.
+- `/metrics` is unavailable while the Commons `MetricsView` service is down. It
+  does not return a successful JVM-only scrape during a Commons restart.
 - Renderable Metrics 4 readings take precedence for the same instrument. Stopping
   the adapter can restore a legacy value, which may look like a counter reset.
 - Unhandled collection failures fail the scrape rather than return partial data.
-  Individual unrenderable readings may fall back to another source; conflicting
-  families may be omitted.
+  Individual unrenderable readings may fall back to another source. A projected
+  family cannot replace the unlabeled series of a different renderable native
+  instrument; other collisions follow the view's preference order.
 
 ## Build and integration tests
 

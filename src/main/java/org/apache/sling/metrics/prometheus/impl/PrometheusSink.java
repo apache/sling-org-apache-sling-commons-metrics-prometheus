@@ -74,7 +74,7 @@ final class PrometheusSink implements MetricSource.Sink {
         if (reading instanceof Number number) {
             addScalar(name, type, "", Collector.Type.GAUGE, number.doubleValue());
         } else if (reading instanceof Boolean state) {
-            addScalar(name, type, "", Collector.Type.GAUGE, state ? 1 : 0);
+            addScalar(name, type, "", Collector.Type.GAUGE, Boolean.TRUE.equals(state) ? 1 : 0);
         }
     }
 

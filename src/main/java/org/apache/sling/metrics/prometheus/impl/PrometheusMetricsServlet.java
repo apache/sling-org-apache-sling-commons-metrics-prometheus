@@ -213,8 +213,8 @@ public class PrometheusMetricsServlet extends MetricsServlet {
             if (prefix.isEmpty()) {
                 return false;
             }
-            Optional<MetricFamilySamples> cached = adapter ? null : nativeFamilies.get(new ReadingKey(source, name));
-            MetricFamilySamples family = cached == null ? render(prefix.get(), reading) : cached.orElse(null);
+            Optional<MetricFamilySamples> cached = adapter ? Optional.empty() : nativeFamilies.get(new ReadingKey(source, name));
+            MetricFamilySamples family = cached.isEmpty() ? render(prefix.get(), reading) : cached.orElse(null);
             if (family == null) {
                 return false;
             }

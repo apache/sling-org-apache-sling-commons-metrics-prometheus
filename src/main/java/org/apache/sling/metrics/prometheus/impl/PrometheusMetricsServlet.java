@@ -67,6 +67,12 @@ public class PrometheusMetricsServlet extends MetricsServlet {
     private static final long serialVersionUID = 1L;
     private static final Logger LOG = LoggerFactory.getLogger(PrometheusMetricsServlet.class);
     private static final AtomicLong LAST_COLLISION = new AtomicLong();
+    private static final AtomicLong LAST_COLLECTION_FAILURE = new AtomicLong();
+    private static final AtomicLong LAST_RESPONSE_FAILURE = new AtomicLong();
+    private static final AtomicLong LAST_NATIVE_FAILURE_OVERFLOW = new AtomicLong();
+    private static final long WARNING_INTERVAL = TimeUnit.MINUTES.toNanos(1);
+    private static final int MAX_NATIVE_FAILURES = 256;
+    private static final Map<NativeWarningKey, Long> NATIVE_FAILURES = new HashMap<>();
     private static final List<String> DERIVED_SUFFIXES = List.of("_total", "_count");
 
     private final transient BundleContext context;
@@ -110,7 +116,7 @@ public class PrometheusMetricsServlet extends MetricsServlet {
                 }
             }
         } catch (RuntimeException | LinkageError e) {
-            LOG.warn("Unable to collect Prometheus metrics", e);
+            logScrapeFailure(LAST_COLLECTION_FAILURE, "Unable to collect Prometheus metrics", e);
             sendScrapeError(response);
             return;
         }
@@ -120,7 +126,7 @@ public class PrometheusMetricsServlet extends MetricsServlet {
             LOG.debug("Unable to write the Prometheus metrics response", e);
             sendScrapeError(response);
         } catch (RuntimeException | LinkageError | ServletException e) {
-            LOG.warn("Unable to render Prometheus metrics", e);
+            logScrapeFailure(LAST_RESPONSE_FAILURE, "Unable to render Prometheus metrics", e);
             sendScrapeError(response);
         }
     }
@@ -173,15 +179,42 @@ public class PrometheusMetricsServlet extends MetricsServlet {
     }
 
     private static void warnCollision(String family, ServiceReference<?> source) {
-        long now = System.nanoTime();
-        long previous = LAST_COLLISION.get();
         Object serviceId = source.getProperty(Constants.SERVICE_ID);
-        if ((previous == 0 || now - previous >= TimeUnit.MINUTES.toNanos(1))
-                && LAST_COLLISION.compareAndSet(previous, now)) {
+        if (shouldWarn(LAST_COLLISION)) {
             LOG.warn("Ignoring conflicting Prometheus family {} from service {} (repeat collisions logged at debug)",
                     family, serviceId);
         } else {
             LOG.debug("Ignoring conflicting Prometheus family {} from service {}", family, serviceId);
+        }
+    }
+
+    private static boolean shouldWarn(AtomicLong lastWarning) {
+        long now = System.nanoTime();
+        long previous = lastWarning.get();
+        return (previous == 0 || now - previous >= WARNING_INTERVAL)
+                && lastWarning.compareAndSet(previous, now);
+    }
+
+    private static synchronized NativeWarning nativeWarning(NativeWarningKey key, long now) {
+        Long previous = NATIVE_FAILURES.get(key);
+        if (previous != null && now - previous < WARNING_INTERVAL) {
+            return NativeWarning.REPEAT;
+        }
+        if (previous == null && NATIVE_FAILURES.size() >= MAX_NATIVE_FAILURES) {
+            NATIVE_FAILURES.values().removeIf(timestamp -> now - timestamp >= WARNING_INTERVAL);
+            if (NATIVE_FAILURES.size() >= MAX_NATIVE_FAILURES) {
+                return NativeWarning.OVERFLOW;
+            }
+        }
+        NATIVE_FAILURES.put(key, now);
+        return NativeWarning.FIRST;
+    }
+
+    private static void logScrapeFailure(AtomicLong lastWarning, String message, Throwable failure) {
+        if (shouldWarn(lastWarning)) {
+            LOG.warn(message, failure);
+        } else {
+            LOG.debug(message, failure);
         }
     }
 
@@ -213,8 +246,9 @@ public class PrometheusMetricsServlet extends MetricsServlet {
             if (prefix.isEmpty()) {
                 return false;
             }
-            Optional<MetricFamilySamples> cached = adapter ? Optional.empty() : nativeFamilies.get(new ReadingKey(source, name));
-            MetricFamilySamples family = cached.isEmpty() ? render(prefix.get(), reading) : cached.orElse(null);
+            // A missing entry has not been evaluated; an empty entry records a failed render.
+            Optional<MetricFamilySamples> cached = adapter ? null : nativeFamilies.get(new ReadingKey(source, name));
+            MetricFamilySamples family = cached == null ? render(prefix.get(), reading) : cached.orElse(null);
             if (family == null) {
                 return false;
             }
@@ -261,8 +295,18 @@ public class PrometheusMetricsServlet extends MetricsServlet {
                 try {
                     return Optional.ofNullable(render(nativeReading.prefix(), nativeReading.reading()));
                 } catch (RuntimeException | LinkageError e) {
-                    LOG.warn("Unable to render conflicting native metric {}",
-                            Collector.sanitizeMetricName(nativeReading.prefix() + "_" + nativeReading.key().name()), e);
+                    String metric = Collector.sanitizeMetricName(nativeReading.prefix() + "_" + nativeReading.key().name());
+                    long serviceId = (Long) nativeReading.key().source().getProperty(Constants.SERVICE_ID);
+                    NativeWarning warning =
+                            nativeWarning(new NativeWarningKey(serviceId, nativeReading.key().name()), System.nanoTime());
+                    if (warning == NativeWarning.FIRST) {
+                        LOG.warn("Unable to render conflicting native metric {} from service {}", metric, serviceId, e);
+                    } else {
+                        if (warning == NativeWarning.OVERFLOW && shouldWarn(LAST_NATIVE_FAILURE_OVERFLOW)) {
+                            LOG.warn("Too many conflicting native metric failures; additional failures logged at debug");
+                        }
+                        LOG.debug("Unable to render conflicting native metric {} from service {}", metric, serviceId, e);
+                    }
                     return Optional.empty();
                 }
             });
@@ -335,6 +379,12 @@ public class PrometheusMetricsServlet extends MetricsServlet {
     }
 
     private record ReadingKey(ServiceReference<?> source, String name) {}
+
+    private record NativeWarningKey(long serviceId, String name) {}
+
+    private enum NativeWarning {
+        FIRST, REPEAT, OVERFLOW
+    }
 
     private record NativeReading(ReadingKey key, String prefix, MetricSource reading) {}
 

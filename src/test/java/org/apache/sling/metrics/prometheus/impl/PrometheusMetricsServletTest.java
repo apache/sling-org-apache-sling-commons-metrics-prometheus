@@ -128,6 +128,61 @@ public class PrometheusMetricsServletTest {
         Assert.assertEquals(2.0, second.get(0).samples.get(0).value, 0);
     }
 
+    /** A successful reservation is reused when the native instrument remains registered. */
+    @Test
+    public void reusesSuccessfulNativeReservation() {
+        ServiceReference<?> adapter = proxy(ServiceReference.class, (p, method, args) ->
+                Constants.OBJECTCLASS.equals(args[0]) ? new String[] {MetricSource.class.getName()} : 1L);
+        ServiceReference<?> nativeRegistry = namedSource();
+        MetricSource.Distribution distribution = proxy(MetricSource.Distribution.class,
+                (p, method, args) -> OptionalDouble.empty());
+        AtomicInteger evaluations = new AtomicInteger();
+        MetricSource gauge = sink -> sink.gauge("duration_count", "gauge", () -> {
+            evaluations.incrementAndGet();
+            return 31;
+        });
+        PrometheusMetricsServlet servlet = new PrometheusMetricsServlet(context(), reader -> {
+            Assert.assertFalse(reader.accept("oak", adapter, "duration",
+                    sink -> sink.histogram("duration", "histogram", 2, distribution)));
+            Assert.assertTrue(reader.accept("oak", nativeRegistry, "duration_count", gauge));
+        });
+
+        var families = servlet.collectView();
+        Assert.assertEquals(1, evaluations.get());
+        Assert.assertEquals(1, families.size());
+        Assert.assertEquals("oak_duration_count", families.get(0).name);
+        Assert.assertEquals(31.0, families.get(0).samples.get(0).value, 0);
+    }
+
+    /** A failed reservation is not retried and does not prevent a healthy fallback. */
+    @Test
+    public void doesNotRetryFailedNativeReservation() {
+        ServiceReference<?> adapter = proxy(ServiceReference.class, (p, method, args) ->
+                Constants.OBJECTCLASS.equals(args[0]) ? new String[] {MetricSource.class.getName()} : 1L);
+        ServiceReference<?> nativeRegistry = namedSource();
+        ServiceReference<?> fallback = proxy(ServiceReference.class, (p, method, args) ->
+                Constants.SERVICE_ID.equals(args[0]) ? 2L : null);
+        AtomicInteger evaluations = new AtomicInteger();
+        MetricSource broken = sink -> {
+            evaluations.incrementAndGet();
+            throw new IllegalStateException("test native render failure");
+        };
+        PrometheusMetricsServlet servlet = new PrometheusMetricsServlet(context(), reader -> {
+            reader.accept("oak", adapter, "requests_total", sink -> sink.gauge("requests_total", "gauge", () -> 4));
+            if (!reader.accept("oak", nativeRegistry, "requests", broken)) {
+                reader.accept("oak", fallback, "requests", sink -> sink.gauge("requests", "gauge", () -> 7));
+            }
+        });
+
+        var families = servlet.collectView();
+        Assert.assertEquals(1, evaluations.get());
+        Assert.assertEquals(2, families.size());
+        Assert.assertEquals("oak_requests_total", families.get(0).name);
+        Assert.assertEquals(4.0, families.get(0).samples.get(0).value, 0);
+        Assert.assertEquals("oak_requests", families.get(1).name);
+        Assert.assertEquals(7.0, families.get(1).samples.get(0).value, 0);
+    }
+
     /** A failing collection must not open the response writer or publish partial metrics. */
     @Test
     public void failsBeforeOpeningTheScrapeResponse() {

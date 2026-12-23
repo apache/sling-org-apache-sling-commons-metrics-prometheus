@@ -19,19 +19,19 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 
 import io.prometheus.client.Collector;
 import io.prometheus.client.Collector.MetricFamilySamples;
 import io.prometheus.client.Collector.MetricFamilySamples.Sample;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
+import org.apache.sling.commons.metrics.reporting.util.WarningCooldown;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Preserves the public exporter's Dropwizard naming, metric types, and timer units. */
 final class PrometheusSink implements MetricSource.Sink {
     private static final Logger LOG = LoggerFactory.getLogger(PrometheusSink.class);
-    private static final AtomicLong LAST_GAUGE_WARNING = new AtomicLong();
+    private static final WarningCooldown GAUGE_WARNINGS = new WarningCooldown();
     private static final List<Double> QUANTILES = List.of(0.5, 0.75, 0.95, 0.98, 0.99, 0.999);
     private final String prefix;
     private MetricFamilySamples family;
@@ -61,10 +61,7 @@ final class PrometheusSink implements MetricSource.Sink {
                 Thread.currentThread().interrupt();
             }
             String safeName = Collector.sanitizeMetricName(prefix + name);
-            long now = System.nanoTime();
-            long previous = LAST_GAUGE_WARNING.get();
-            if ((previous == 0 || now - previous >= TimeUnit.MINUTES.toNanos(1))
-                    && LAST_GAUGE_WARNING.compareAndSet(previous, now)) {
+            if (GAUGE_WARNINGS.tryAcquire(System.nanoTime())) {
                 LOG.warn("Unable to read gauge {} (repeat failures logged at debug)", safeName, e);
             } else {
                 LOG.debug("Unable to read gauge {}", safeName, e);

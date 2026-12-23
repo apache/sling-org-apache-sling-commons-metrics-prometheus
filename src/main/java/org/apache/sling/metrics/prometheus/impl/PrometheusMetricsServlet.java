@@ -29,8 +29,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 
 import javax.servlet.Servlet;
@@ -45,6 +43,7 @@ import io.prometheus.client.CollectorRegistry;
 import io.prometheus.client.exporter.MetricsServlet;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
 import org.apache.sling.commons.metrics.reporting.MetricsView;
+import org.apache.sling.commons.metrics.reporting.util.WarningCooldown;
 import org.apache.sling.commons.metrics.reporting.util.WarningLimiter;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
@@ -67,11 +66,10 @@ public class PrometheusMetricsServlet extends MetricsServlet {
     @Serial
     private static final long serialVersionUID = 1L;
     private static final Logger LOG = LoggerFactory.getLogger(PrometheusMetricsServlet.class);
-    private static final AtomicLong LAST_COLLISION = new AtomicLong();
-    private static final AtomicLong LAST_COLLECTION_FAILURE = new AtomicLong();
-    private static final AtomicLong LAST_RESPONSE_FAILURE = new AtomicLong();
-    private static final AtomicLong LAST_NATIVE_FAILURE_OVERFLOW = new AtomicLong();
-    private static final long WARNING_INTERVAL = TimeUnit.MINUTES.toNanos(1);
+    private static final WarningCooldown COLLISION_WARNINGS = new WarningCooldown();
+    private static final WarningCooldown COLLECTION_FAILURE_WARNINGS = new WarningCooldown();
+    private static final WarningCooldown RESPONSE_FAILURE_WARNINGS = new WarningCooldown();
+    private static final WarningCooldown NATIVE_FAILURE_OVERFLOW_WARNINGS = new WarningCooldown();
     private static final WarningLimiter<NativeWarningKey> NATIVE_FAILURES = new WarningLimiter<>();
     private static final List<String> DERIVED_SUFFIXES = List.of("_total", "_count");
 
@@ -116,7 +114,7 @@ public class PrometheusMetricsServlet extends MetricsServlet {
                 }
             }
         } catch (RuntimeException | LinkageError e) {
-            logScrapeFailure(LAST_COLLECTION_FAILURE, "Unable to collect Prometheus metrics", e);
+            logScrapeFailure(COLLECTION_FAILURE_WARNINGS, "Unable to collect Prometheus metrics", e);
             sendScrapeError(response);
             return;
         }
@@ -126,7 +124,7 @@ public class PrometheusMetricsServlet extends MetricsServlet {
             LOG.debug("Unable to write the Prometheus metrics response", e);
             sendScrapeError(response);
         } catch (RuntimeException | LinkageError | ServletException e) {
-            logScrapeFailure(LAST_RESPONSE_FAILURE, "Unable to render Prometheus metrics", e);
+            logScrapeFailure(RESPONSE_FAILURE_WARNINGS, "Unable to render Prometheus metrics", e);
             sendScrapeError(response);
         }
     }
@@ -180,7 +178,7 @@ public class PrometheusMetricsServlet extends MetricsServlet {
 
     private static void warnCollision(String family, ServiceReference<?> source) {
         Object serviceId = source.getProperty(Constants.SERVICE_ID);
-        if (shouldWarn(LAST_COLLISION)) {
+        if (COLLISION_WARNINGS.tryAcquire(System.nanoTime())) {
             LOG.warn("Ignoring conflicting Prometheus family {} from service {} (repeat collisions logged at debug)",
                     family, serviceId);
         } else {
@@ -188,15 +186,8 @@ public class PrometheusMetricsServlet extends MetricsServlet {
         }
     }
 
-    private static boolean shouldWarn(AtomicLong lastWarning) {
-        long now = System.nanoTime();
-        long previous = lastWarning.get();
-        return (previous == 0 || now - previous >= WARNING_INTERVAL)
-                && lastWarning.compareAndSet(previous, now);
-    }
-
-    private static void logScrapeFailure(AtomicLong lastWarning, String message, Throwable failure) {
-        if (shouldWarn(lastWarning)) {
+    private static void logScrapeFailure(WarningCooldown cooldown, String message, Throwable failure) {
+        if (cooldown.tryAcquire(System.nanoTime())) {
             LOG.warn(message, failure);
         } else {
             LOG.debug(message, failure);
@@ -282,12 +273,14 @@ public class PrometheusMetricsServlet extends MetricsServlet {
                 } catch (RuntimeException | LinkageError e) {
                     String metric = Collector.sanitizeMetricName(nativeReading.prefix() + "_" + nativeReading.key().name());
                     long serviceId = (Long) nativeReading.key().source().getProperty(Constants.SERVICE_ID);
+                    long now = System.nanoTime();
                     WarningLimiter.Decision warning = NATIVE_FAILURES.tryAcquire(
-                            new NativeWarningKey(serviceId, nativeReading.key().name()), System.nanoTime());
+                            new NativeWarningKey(serviceId, nativeReading.key().name()), now);
                     if (warning == WarningLimiter.Decision.WARN) {
                         LOG.warn("Unable to render conflicting native metric {} from service {}", metric, serviceId, e);
                     } else {
-                        if (warning == WarningLimiter.Decision.AT_CAPACITY && shouldWarn(LAST_NATIVE_FAILURE_OVERFLOW)) {
+                        if (warning == WarningLimiter.Decision.AT_CAPACITY
+                                && NATIVE_FAILURE_OVERFLOW_WARNINGS.tryAcquire(now)) {
                             LOG.warn("Too many conflicting native metric failures; additional failures logged at debug");
                         }
                         LOG.debug("Unable to render conflicting native metric {} from service {}", metric, serviceId, e);

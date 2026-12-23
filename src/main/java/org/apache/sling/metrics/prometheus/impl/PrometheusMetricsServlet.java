@@ -45,6 +45,7 @@ import io.prometheus.client.CollectorRegistry;
 import io.prometheus.client.exporter.MetricsServlet;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
 import org.apache.sling.commons.metrics.reporting.MetricsView;
+import org.apache.sling.commons.metrics.reporting.util.WarningLimiter;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
 import org.osgi.framework.ServiceReference;
@@ -71,8 +72,7 @@ public class PrometheusMetricsServlet extends MetricsServlet {
     private static final AtomicLong LAST_RESPONSE_FAILURE = new AtomicLong();
     private static final AtomicLong LAST_NATIVE_FAILURE_OVERFLOW = new AtomicLong();
     private static final long WARNING_INTERVAL = TimeUnit.MINUTES.toNanos(1);
-    private static final int MAX_NATIVE_FAILURES = 256;
-    private static final Map<NativeWarningKey, Long> NATIVE_FAILURES = new HashMap<>();
+    private static final WarningLimiter<NativeWarningKey> NATIVE_FAILURES = new WarningLimiter<>();
     private static final List<String> DERIVED_SUFFIXES = List.of("_total", "_count");
 
     private final transient BundleContext context;
@@ -195,21 +195,6 @@ public class PrometheusMetricsServlet extends MetricsServlet {
                 && lastWarning.compareAndSet(previous, now);
     }
 
-    private static synchronized NativeWarning nativeWarning(NativeWarningKey key, long now) {
-        Long previous = NATIVE_FAILURES.get(key);
-        if (previous != null && now - previous < WARNING_INTERVAL) {
-            return NativeWarning.REPEAT;
-        }
-        if (previous == null && NATIVE_FAILURES.size() >= MAX_NATIVE_FAILURES) {
-            NATIVE_FAILURES.values().removeIf(timestamp -> now - timestamp >= WARNING_INTERVAL);
-            if (NATIVE_FAILURES.size() >= MAX_NATIVE_FAILURES) {
-                return NativeWarning.OVERFLOW;
-            }
-        }
-        NATIVE_FAILURES.put(key, now);
-        return NativeWarning.FIRST;
-    }
-
     private static void logScrapeFailure(AtomicLong lastWarning, String message, Throwable failure) {
         if (shouldWarn(lastWarning)) {
             LOG.warn(message, failure);
@@ -297,12 +282,12 @@ public class PrometheusMetricsServlet extends MetricsServlet {
                 } catch (RuntimeException | LinkageError e) {
                     String metric = Collector.sanitizeMetricName(nativeReading.prefix() + "_" + nativeReading.key().name());
                     long serviceId = (Long) nativeReading.key().source().getProperty(Constants.SERVICE_ID);
-                    NativeWarning warning =
-                            nativeWarning(new NativeWarningKey(serviceId, nativeReading.key().name()), System.nanoTime());
-                    if (warning == NativeWarning.FIRST) {
+                    WarningLimiter.Decision warning = NATIVE_FAILURES.tryAcquire(
+                            new NativeWarningKey(serviceId, nativeReading.key().name()), System.nanoTime());
+                    if (warning == WarningLimiter.Decision.WARN) {
                         LOG.warn("Unable to render conflicting native metric {} from service {}", metric, serviceId, e);
                     } else {
-                        if (warning == NativeWarning.OVERFLOW && shouldWarn(LAST_NATIVE_FAILURE_OVERFLOW)) {
+                        if (warning == WarningLimiter.Decision.AT_CAPACITY && shouldWarn(LAST_NATIVE_FAILURE_OVERFLOW)) {
                             LOG.warn("Too many conflicting native metric failures; additional failures logged at debug");
                         }
                         LOG.debug("Unable to render conflicting native metric {} from service {}", metric, serviceId, e);
@@ -381,10 +366,6 @@ public class PrometheusMetricsServlet extends MetricsServlet {
     private record ReadingKey(ServiceReference<?> source, String name) {}
 
     private record NativeWarningKey(long serviceId, String name) {}
-
-    private enum NativeWarning {
-        FIRST, REPEAT, OVERFLOW
-    }
 
     private record NativeReading(ReadingKey key, String prefix, MetricSource reading) {}
 

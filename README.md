@@ -4,47 +4,85 @@
 
 # Apache Sling Commons Prometheus Metrics Exporter
 
-This module is part of the [Apache Sling](https://sling.apache.org) project.
+An [Apache Sling](https://sling.apache.org) bundle that exposes JVM metrics and
+the Sling Commons Metrics reporting view at `/metrics`. The view includes native
+Dropwizard Metrics 3 registries and sources published by optional adapters.
 
-This bundle exposes the collected metrics under the `/metrics` path and provides the following features:
+## Metrics 3 deployment
 
-- exports JVM metrics by default
-- supports multiple `MetricRegistry` instances
+Use Java 17 or newer and Sling Commons Metrics with the SLING-11500 reporting API
+([apache/sling-org-apache-sling-commons-metrics#14](https://github.com/apache/sling-org-apache-sling-commons-metrics/pull/14)).
+Metrics 3 producers must share a Metrics 3 package provider in the range `[3.2,4)`
+with Commons Metrics. Upgrade Metrics 3.1 installations and refresh affected
+bundles before switching exporters. The exporter does not import Dropwizard or require
+`simpleclient_dropwizard`. It supports Prometheus simpleclient versions through
+0.10.0; 0.11.0 introduced tracer/OpenTelemetry dependencies without the required
+OSGi bundle metadata.
 
-## Deployment
-
-The bundle is compatible with [prometheus/client-java](https://github.com/prometheus/client_java/)
-versions up to 0.10.0. Version 0.11.0 introduced a mandatory dependency on opentelemetry-api,
-which is not a valid OSGi bundle. This was rectified in version 0.16.0, but unfortunately
-versions >= 0.15.0 depend on version 4.0 of Dropwizard metrics, which is not supported by the current org.apache.sling.commons.metrics.bundle .
-
-A recommended feature model file for deploying this bundle and additional dependencies is
+Example Sling feature model:
 
 ```json
+{
   "bundles": [
-    {
-        "id": "io.prometheus/simpleclient/0.10.0",
-        "start-order": 20
-    },
-    {
-        "id": "io.prometheus/simpleclient_common/0.10.0",
-        "start-order": 20
-    },
-    {
-        "id": "io.prometheus/simpleclient_servlet/0.10.0",
-        "start-order": 20
-    },
-    {
-        "id": "io.prometheus/simpleclient_dropwizard/0.10.0",
-        "start-order": 20
-    },
-    {
-        "id": "io.prometheus/simpleclient_hotspot/0.10.0",
-        "start-order": 20
-    },
-    {
-        "id": "org.apache.sling/org.apache.sling.commons.metrics.prometheus/1.0-SNAPSHOT",
-        "start-order": 20
-    }
+    { "id": "io.prometheus/simpleclient/0.10.0", "start-order": 20 },
+    { "id": "io.prometheus/simpleclient_common/0.10.0", "start-order": 20 },
+    { "id": "io.prometheus/simpleclient_servlet/0.10.0", "start-order": 20 },
+    { "id": "io.prometheus/simpleclient_hotspot/0.10.0", "start-order": 20 },
+    { "id": "org.apache.sling/org.apache.sling.commons.metrics/2.0.1-SNAPSHOT", "start-order": 20 },
+    { "id": "org.apache.sling/org.apache.sling.commons.metrics.prometheus/0.1.3-SNAPSHOT", "start-order": 20 }
   ]
+}
 ```
+
+## Metrics 4 via Sling Whiteboard
+
+The adapter and its integration tests live in Sling Whiteboard's
+`sling-metrics-prometheus-metrics4` module, in
+[apache/sling-whiteboard#131](https://github.com/apache/sling-whiteboard/pull/131).
+This repository builds only the exporter, which still owns `/metrics`. The
+adapter contributes Metrics 4 registries through the shared Sling Commons Metrics
+reporting view.
+
+Keep the Metrics 3 deployment above and add:
+
+- Dropwizard `metrics-core` 4.x alongside Metrics 3.
+- The Whiteboard adapter bundle:
+  `org.apache.sling:org.apache.sling.commons.metrics.prometheus.metrics4`.
+
+The shared view feeds the Sling Web Console even without the exporter. The
+Web Console additionally requires Jakarta Servlet and the Felix Inventory API.
+`/metrics` still uses `javax.servlet`.
+Verify a known series from each Metrics version in the same scrape.
+
+### Reporting behavior
+
+- With the adapter installed, `/metrics` reports both versions. Without it,
+  the same exporter continues to report native Metrics 3 readings.
+- `/metrics` is unavailable while the Commons `MetricsView` service is down. It
+  does not return a successful JVM-only scrape during a Commons restart.
+- Renderable Metrics 4 readings take precedence for the same instrument. Stopping
+  the adapter can restore a legacy value, which may look like a counter reset.
+- Unhandled collection failures fail the scrape rather than return partial data.
+  Individual unrenderable readings may fall back to another source. A projected
+  family cannot replace the unlabeled series of a different renderable native
+  instrument; other collisions follow the view's preference order.
+
+## Build and integration tests
+
+For the adapter, use Java 17+ and separate checkouts containing the linked
+SLING-11500 changes. Until compatible releases are available, build in this order:
+
+```bash
+# Sling Commons Metrics checkout
+mvn clean install
+
+# This exporter checkout
+mvn clean install
+
+# Sling Whiteboard checkout
+mvn -f sling-metrics-prometheus-metrics4/pom.xml clean verify
+```
+
+The Whiteboard test runs both Metrics versions in embedded Felix, including
+adapter stop/restart and servlet/inventory reporting. No Oak or AEM instance is
+needed.
